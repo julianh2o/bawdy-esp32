@@ -299,6 +299,9 @@ body.modal-open { overflow: hidden; }
 /* ---------- assistant (chat in the editor modal) ---------- */
 
 .pe-assistant { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.pe-assistant-status { width: 9px; height: 9px; display: inline-block; border-radius: 50%; background: #d99b20; }
+.pe-assistant-status[data-state="online"] { background: #27884a; }
+.pe-assistant-status[data-state="offline"] { background: #c43d3d; }
 .pe-chat-log {
   display: flex;
   flex-direction: column;

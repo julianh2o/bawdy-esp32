@@ -99,7 +99,13 @@ class SequencerHandler(BaseHTTPRequestHandler):
             return
         path = unquote(urlparse(self.path).path.rstrip("/"))
         if path == "/api/assistant":
-            self._send_json(200, self.server.assistant.describe())
+            info = self.server.assistant.describe()
+            status = self.server.assistant.status()
+            info["active"] = status["active"]
+            self._send_json(200, info)
+            return
+        if path == "/api/assistant/status":
+            self._send_json(200, self.server.assistant.status())
             return
         if path == "/clock":
             self._send_clock()
@@ -201,7 +207,7 @@ class SequencerHandler(BaseHTTPRequestHandler):
         """
         config = self.server.assistant
         if not config.enabled:
-            self._send_error(503, "The assistant isn't configured: set ASSISTANT_BASE_URL and ASSISTANT_MODEL on the web server.")
+            self._send_error(503, "The assistant isn't configured: set ASSISTANT_BASE_URL/ASSISTANT_MODEL or STRATA_BASE_URL/STRATA_MODEL on the web server.")
             return
         length = int(self.headers.get("Content-Length", 0))
         if length > MAX_BODY:
@@ -228,7 +234,7 @@ class SequencerHandler(BaseHTTPRequestHandler):
 
         chunks = stream_chat(config, messages)
         try:
-            send({"type": "status", "text": f"Waiting for {config.model}…"})
+            send({"type": "status", "text": "Waiting for response…"})
             for chunk in chunks:
                 send(chunk)
             send({"type": "done"})

@@ -49,6 +49,21 @@ Each entry: `name = { type = ..., default = ..., ... }`. Types:
   declaring one always gives nil. The param reads the key with its own name unless you set `key`. So for a value
   named `audio.level`, declare it like this and read it as `p.level`:
   `level = { type = "api", key = "audio.level", default = 0 }`
+
+### Audio / beatmatch values
+
+Available live keys: `audio.bpm` float 40–240, or exactly -1 when no recent beat; treat `bpm <= 0` as no beat and use an idle/ambient look (never divide by it). `audio.beat_time` is the Unix timestamp in seconds of the current quarter-note downbeat; `audio.next_beat` is the predicted next downbeat. `audio.beat`, `audio.kick` (~35–130 Hz), `audio.snare` (~200–2400 Hz), and `audio.hihat` (~5.5–16 kHz) are 0–1 onset/transient envelopes. `audio.bass` is normalized 40–160 Hz energy; `audio.level` is normalized overall RMS; `audio.energy` is smoothed 0–1 macro intensity (RMS, bass, and transients; fast attack, slow decay); `audio.bands` is seven 0–1 spectrum bands from sub-bass to brilliance.
+
+```lua
+params = {
+  energy = { type = "api", key = "audio.energy", default = 0 },
+  kick = { type = "api", key = "audio.kick", default = 0 },
+}
+function pixel(n, t, p)
+  return p.energy, p.kick, p.energy * 0.5
+end
+```
+
 Give params readable `label`s and sensible defaults so the pattern looks good untouched. Expose the obvious knobs
 (colors, speed, size) as params instead of hard-coding them.
 

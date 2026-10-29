@@ -21,6 +21,8 @@ import json
 import os
 import re
 import time
+import threading
+from datetime import datetime, timezone
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -34,8 +36,28 @@ MAX_MESSAGES = 40  # conversation turns kept per request (the oldest are dropped
 MAX_MESSAGE_CHARS = 20_000  # per message, to keep a runaway paste from blowing the context
 MAX_SOURCE_CHARS = 30_000
 CONNECT_TIMEOUT = 600.0  # a local model can take minutes to load into VRAM before the first token
+HEALTH_TTL = 15.0
+PROBE_TIMEOUT = 3.0
+_health_cache: dict[tuple[str, str, str], tuple[float, bool, str]] = {}
+_health_lock = threading.Lock()
 
 _THINK_RE = re.compile(r"<think>.*?(</think>|$)", re.S)
+
+
+@dataclass(frozen=True)
+class AssistantProvider:
+    name: str
+    display_name: str
+    base_url: str
+    model: str
+    api_key: str = ""
+    reasoning_effort: str = ""
+    temperature: float = 0.3
+    timeout: float = 600.0
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.base_url and self.model)
 
 
 @dataclass(frozen=True)
@@ -46,10 +68,23 @@ class AssistantConfig:
     temperature: float = 0.3
     timeout: float = 600.0  # whole reply, including thinking; stops a model stuck in a reasoning loop
     reasoning_effort: str = ""  # "" leaves the model's default
+    display_name: str = ""
+    strata_base_url: str = ""
+    strata_model: str = ""
+    strata_api_key: str = ""
+    strata_reasoning_effort: str = ""
+    strata_display_name: str = ""
 
     @property
-    def enabled(self) -> bool:
-        return bool(self.base_url and self.model)
+    def providers(self) -> list[AssistantProvider]:
+        result = []
+        if self.strata_base_url and self.strata_model:
+            result.append(AssistantProvider("strata", self.strata_display_name or "Qwen3.8 Flash Next (Strata)", self.strata_base_url,
+                self.strata_model, self.strata_api_key, self.strata_reasoning_effort, self.temperature, self.timeout))
+        if self.base_url and self.model:
+            result.append(AssistantProvider("local", self.display_name or self.model, self.base_url, self.model,
+                self.api_key, self.reasoning_effort, self.temperature, self.timeout))
+        return result
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> AssistantConfig:
@@ -61,6 +96,12 @@ class AssistantConfig:
             temperature=float(env.get("ASSISTANT_TEMPERATURE") or 0.3),
             timeout=float(env.get("ASSISTANT_TIMEOUT") or 600),
             reasoning_effort=(env.get("ASSISTANT_REASONING_EFFORT") or "").strip().lower(),
+            display_name=(env.get("ASSISTANT_DISPLAY_NAME") or "").strip(),
+            strata_base_url=(env.get("STRATA_BASE_URL") or "").strip().rstrip("/"),
+            strata_model=(env.get("STRATA_MODEL") or "").strip(),
+            strata_api_key=(env.get("STRATA_API_KEY") or "").strip(),
+            strata_reasoning_effort=(env.get("STRATA_REASONING_EFFORT") or "").strip().lower(),
+            strata_display_name=(env.get("STRATA_DISPLAY_NAME") or "").strip(),
         )
 
     def describe(self) -> dict[str, Any]:
@@ -69,7 +110,42 @@ class AssistantConfig:
             "enabled": self.enabled,
             "model": self.model,
             "provider": (urlparse(self.base_url).hostname or "") if self.base_url else "",
+            "display_name": (self.active_provider().display_name if self.active_provider() else (self.display_name or self.model)),
         }
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.providers)
+
+    def active_provider(self) -> AssistantProvider | None:
+        return next((p for p in self.providers if provider_health(p)["healthy"]), None)
+
+    def status(self) -> dict[str, Any]:
+        results = [(p, provider_health(p)) for p in self.providers]
+        active = next(((p, h) for p, h in results if h["healthy"]), None)
+        return {"enabled": self.enabled,
+                "active": ({"name": active[0].name, "display_name": active[0].display_name, "healthy": True} if active else None),
+                "providers": [{"name": p.name, "display_name": p.display_name, "healthy": h["healthy"], "checked_at": h["checked_at"]} for p, h in results]}
+
+
+def provider_health(provider: AssistantProvider, force: bool = False) -> dict[str, Any]:
+    key = (provider.base_url, provider.model, provider.api_key)
+    now = time.monotonic()
+    with _health_lock:
+        cached = _health_cache.get(key)
+        if cached and not force and now - cached[0] < HEALTH_TTL:
+            return {"healthy": cached[1], "checked_at": cached[2]}
+        req = urllib.request.Request(f"{provider.base_url}/models", method="GET")
+        if provider.api_key:
+            req.add_header("Authorization", f"Bearer {provider.api_key}")
+        try:
+            with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT) as response:
+                healthy = 200 <= response.status < 300
+        except Exception:
+            healthy = False
+        checked = datetime.now(timezone.utc).isoformat()
+        _health_cache[key] = (time.monotonic(), healthy, checked)
+        return {"healthy": healthy, "checked_at": checked}
 
 
 class AssistantError(Exception):
@@ -130,38 +206,41 @@ def stream_chat(config: AssistantConfig, messages: list[dict[str, str]]) -> Iter
     """
     if not config.enabled:
         raise AssistantError("The assistant isn't configured (set ASSISTANT_BASE_URL and ASSISTANT_MODEL).")
+    provider = config.active_provider()
+    if provider is None:
+        raise AssistantError("No AI provider is currently reachable.")
     payload: dict[str, Any] = {
-        "model": config.model,
+        "model": provider.model,
         "messages": messages,
         "stream": True,
-        "temperature": config.temperature,
+        "temperature": provider.temperature,
     }
-    if config.reasoning_effort:
-        payload["reasoning_effort"] = config.reasoning_effort
+    if provider.reasoning_effort:
+        payload["reasoning_effort"] = provider.reasoning_effort
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(f"{config.base_url}/chat/completions", data=body, method="POST")
+    req = urllib.request.Request(f"{provider.base_url}/chat/completions", data=body, method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "text/event-stream")
     deadline = time.monotonic() + config.timeout
-    if config.api_key:
-        req.add_header("Authorization", f"Bearer {config.api_key}")
+    if provider.api_key:
+        req.add_header("Authorization", f"Bearer {provider.api_key}")
     try:
-        resp = urllib.request.urlopen(req, timeout=min(CONNECT_TIMEOUT, config.timeout))
+        resp = urllib.request.urlopen(req, timeout=min(CONNECT_TIMEOUT, provider.timeout))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:500]
         try:
             detail = json.loads(detail).get("error", {}).get("message") or detail
         except (ValueError, AttributeError):
             pass
-        raise AssistantError(f"{config.model}: HTTP {e.code}: {detail}") from e
+        raise AssistantError(f"{provider.model}: HTTP {e.code}: {detail}") from e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         reason = getattr(e, "reason", e)
-        raise AssistantError(f"Can't reach the model at {urlparse(config.base_url).hostname}: {reason}") from e
+        raise AssistantError(f"Can't reach the model at {urlparse(provider.base_url).hostname}: {reason}") from e
 
     with resp:
         for raw in resp:
             if time.monotonic() > deadline:
-                raise AssistantError(f"{config.model} took longer than {config.timeout:.0f} s; stopped.")
+                raise AssistantError(f"{provider.model} took longer than {provider.timeout:.0f} s; stopped.")
             event = _parse_sse_line(raw.decode("utf-8", "replace"))
             if event is None:
                 continue

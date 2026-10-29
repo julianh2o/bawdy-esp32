@@ -10,6 +10,7 @@ const MAX_REPAIRS = 2;
 
 let host = null; // editor hooks from patterns.js: getSource, getName, apply, applyAsNew, check, banner
 let enabled = false; // the server has an assistant configured
+let statusTimer = null;
 const chat = {
   messages: [], // {role: "user"|"assistant", content, note?: true}; notes are shown but not sent
   busy: false,
@@ -114,7 +115,7 @@ function codeBlock(part, { final, streaming, msg, index }) {
   wrap.append(details);
   if (!isLua(part) || !part.closed || streaming) return wrap;
 
-  const result = check(part.code);
+  const result = streaming || msg.status === "Checking code…" ? null : check(part.code);
   const actions = el("div", { class: "row small" }, checkLabel(result));
   if (result) actions.append(el("span", { class: "err pe-chat-err" }, result));
   actions.append(el("span", { class: "spacer" }));
@@ -152,7 +153,7 @@ function messageNode(m, { streaming = false } = {}) {
     if (part.kind === "text") body.append(...prose(part.text));
     else body.append(codeBlock(part, { final: i === lastLua, streaming, msg: m, index: i }));
   });
-  if (streaming && visible && m.status) body.append(el("div", { class: "muted small" }, m.status));
+  if (visible && m.status) body.append(el("div", { class: "muted small" }, m.status));
   return el("div", { class: "pe-chat-msg assistant" }, body);
 }
 
@@ -175,6 +176,8 @@ function render(streamingMsg = null) {
 async function streamReply(reply) {
   const history = chat.messages.filter((m) => !m.note && m !== reply).map(({ role, content }) => ({ role, content }));
   chat.abort = new AbortController();
+  reply.status = "Waiting for response…";
+  render(reply);
   const resp = await fetch("/api/assistant/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -201,7 +204,7 @@ async function streamReply(reply) {
       buf = buf.slice(i + 2);
       if (!line.startsWith("data:")) continue;
       const ev = JSON.parse(line.slice(5));
-      if (ev.type === "text") { reply.content += ev.text; reply.status = ""; }
+      if (ev.type === "text") { reply.content += ev.text; reply.status = "Writing…"; }
       else if (ev.type === "reasoning") { thinking += ev.text.length; reply.status = `Thinking… (${thinking} chars)`; }
       else if (ev.type === "status") reply.status = ev.text;
       else if (ev.type === "error") throw new Error(ev.text);
@@ -217,29 +220,32 @@ async function streamReply(reply) {
 
 async function ask(text, { repairs = 0, auto = false, forceApply = false } = {}) {
   chat.messages.push({ role: "user", content: text, auto });
-  const reply = { role: "assistant", content: "", status: "Sending…" };
+  const reply = { role: "assistant", content: "", status: repairs ? `Retrying (attempt ${repairs} of ${MAX_REPAIRS})…` : "Sending request…" };
   chat.messages.push(reply);
   chat.busy = true;
   render(reply);
 
   let failed = null;
   try {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
     await streamReply(reply);
   } catch (e) {
     failed = e.name === "AbortError" ? "Stopped." : e.message;
   }
   chat.busy = false;
   chat.abort = null;
-  reply.status = "";
+  const code = failed ? null : replyCode(reply.content);
+  reply.status = code ? "Checking code…" : "";
   if (!stripThinking(reply.content)) chat.messages.pop(); // nothing came back
   if (failed) chat.messages.push({ role: "assistant", note: true, error: failed !== "Stopped.", content: failed });
   render();
   if (failed) return { applied: false, error: failed };
 
   // Test the code it sent; on failure, hand the error back for a fix.
-  const code = replyCode(reply.content);
   if (!code) return { applied: false, error: null, note: "The assistant answered without code. Open the editor to read it." };
+  await new Promise((resolve) => requestAnimationFrame(resolve));
   const result = check(code);
+  reply.status = "";
   if (result === "" && (forceApply || $("assistant-autoapply").checked)) {
     host.apply(code);
     return { applied: true, error: null };
@@ -289,7 +295,7 @@ export async function initAssistant(hooks) {
   if (!info.enabled) return false;
   enabled = true;
   $("assistant").hidden = false;
-  $("assistant-model").textContent = `${info.model}${info.provider ? ` · ${info.provider}` : ""}`;
+  $("assistant-model").textContent = info.display_name || info.model || info.active?.display_name || "AI assistant";
   $("assistant-form").addEventListener("submit", send);
   $("assistant-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) send(e);
@@ -307,5 +313,26 @@ export async function initAssistant(hooks) {
     try { localStorage.setItem("lightd.assistant.autoapply", e.target.checked ? "1" : "0"); } catch { /* ignore */ }
   });
   render();
+  const pollStatus = async () => {
+    const badge = $("assistant-status");
+    if (!badge) return;
+    badge.dataset.state = "checking";
+    badge.title = "Checking provider status…";
+    try {
+      const response = await fetch("/api/assistant/status", { cache: "no-store" });
+      const status = await response.json();
+      const active = status.active;
+      badge.dataset.state = active?.healthy ? "online" : "offline";
+      badge.title = active ? `Online · ${status.providers.find((p) => p.name === active.name)?.checked_at || "checked recently"}`
+        : `No provider reachable · ${status.providers.map((p) => `${p.display_name}: ${p.checked_at}`).join(", ")}`;
+      if (active?.display_name) $("assistant-model").textContent = active.display_name;
+    } catch {
+      badge.dataset.state = "offline";
+      badge.title = "Could not read provider status";
+    }
+  };
+  pollStatus();
+  statusTimer = setInterval(pollStatus, 15000);
+  window.addEventListener("beforeunload", () => clearInterval(statusTimer), { once: true });
   return true;
 }

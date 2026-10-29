@@ -6,8 +6,9 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from unittest.mock import patch
 
-from wled_sequencer.assistant import AssistantConfig, AssistantError, build_messages, stream_chat
+from wled_sequencer.assistant import AssistantConfig, AssistantError, build_messages, provider_health, stream_chat, _health_cache
 from wled_sequencer.server import SequencerAppServer
 
 
@@ -20,6 +21,11 @@ class _FakeLLM(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            self.send_response(200)
+            self.end_headers()
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -67,14 +73,41 @@ class TestBuildMessages(unittest.TestCase):
         cfg = AssistantConfig.from_env({"ASSISTANT_BASE_URL": "http://x:11434/v1/", "ASSISTANT_MODEL": "m"})
         self.assertTrue(cfg.enabled)
         self.assertEqual(cfg.base_url, "http://x:11434/v1")
-        self.assertEqual(cfg.describe(), {"enabled": True, "model": "m", "provider": "x"})
+        self.assertEqual(cfg.describe()["model"], "m")
+        self.assertEqual(cfg.describe()["provider"], "x")
+        self.assertEqual(cfg.describe()["display_name"], "m")
         self.assertEqual(cfg.reasoning_effort, "")
         self.assertFalse(AssistantConfig.from_env({}).enabled)
         self.assertEqual(AssistantConfig.from_env({"ASSISTANT_REASONING_EFFORT": " Low "}).reasoning_effort, "low")
 
+    def test_multi_provider_env_order_and_names(self):
+        cfg = AssistantConfig.from_env({"ASSISTANT_BASE_URL": "http://local/v1", "ASSISTANT_MODEL": "qwen-abliterated-48k",
+            "ASSISTANT_DISPLAY_NAME": "Local", "STRATA_BASE_URL": "https://strata/v1", "STRATA_MODEL": "flash",
+            "STRATA_DISPLAY_NAME": "Strata", "STRATA_API_KEY": "secret", "STRATA_REASONING_EFFORT": " LOW "})
+        self.assertEqual([p.name for p in cfg.providers], ["strata", "local"])
+        self.assertEqual(cfg.providers[0].display_name, "Strata")
+        self.assertEqual(cfg.providers[0].reasoning_effort, "low")
+        self.assertEqual(cfg.providers[1].display_name, "Local")
+        unnamed = AssistantConfig.from_env({"STRATA_BASE_URL": "https://strata/v1", "STRATA_MODEL": "flash"})
+        self.assertEqual(unnamed.providers[0].display_name, "Qwen3.8 Flash Next (Strata)")
+
+    def test_health_cache_expires_after_ttl(self):
+        from wled_sequencer import assistant
+        provider = assistant.AssistantProvider("local", "Local", "http://probe/v1", "m")
+        _health_cache.clear()
+        response = type("Response", (), {"status": 200, "__enter__": lambda self: self, "__exit__": lambda *args: None})()
+        with patch.object(assistant.time, "monotonic", side_effect=[100.0, 100.0, 101.0, 116.0, 116.0]), \
+             patch.object(assistant.urllib.request, "urlopen", return_value=response) as open_url:
+            first = provider_health(provider)
+            second = provider_health(provider)
+            third = provider_health(provider)
+        self.assertEqual(first["checked_at"], second["checked_at"])
+        self.assertEqual(open_url.call_count, 2)
+
 
 class TestAssistantServer(unittest.TestCase):
     def setUp(self):
+        _health_cache.clear()
         _FakeLLM.requests = []
         _FakeLLM.status = 200
         self.llm = ThreadingHTTPServer(("127.0.0.1", 0), _FakeLLM)
@@ -99,7 +132,19 @@ class TestAssistantServer(unittest.TestCase):
     def test_info_hides_key_and_url(self):
         with urllib.request.urlopen(f"{self.base}/api/assistant", timeout=5) as resp:
             info = json.loads(resp.read())
-        self.assertEqual(info, {"enabled": True, "model": "test-model", "provider": "127.0.0.1"})
+        self.assertEqual(info["enabled"], True)
+        self.assertEqual(info["display_name"], "test-model")
+        self.assertNotIn("api_key", info)
+        self.assertNotIn("base_url", info)
+
+    def test_status_shape_and_probe_cache(self):
+        with urllib.request.urlopen(f"{self.base}/api/assistant/status", timeout=5) as resp:
+            status = json.loads(resp.read())
+        self.assertTrue(status["enabled"])
+        self.assertEqual(status["active"]["display_name"], "test-model")
+        self.assertTrue(status["providers"][0]["healthy"])
+        checked = status["providers"][0]["checked_at"]
+        self.assertEqual(provider_health(self.cfg.providers[0])["checked_at"], checked)
 
     def test_streams_reply(self):
         events = self.chat({"messages": [{"role": "user", "content": "red"}], "source": "-- old", "name": "x"})
@@ -121,6 +166,18 @@ class TestAssistantServer(unittest.TestCase):
         cfg = AssistantConfig(base_url=self.cfg.base_url, model="m", reasoning_effort="low")
         list(stream_chat(cfg, [{"role": "user", "content": "hi"}]))
         self.assertEqual(_FakeLLM.requests[-1]["body"]["reasoning_effort"], "low")
+
+    def test_fallback_when_priority_provider_is_unhealthy(self):
+        cfg = AssistantConfig(base_url=self.cfg.base_url, model="local-model", strata_base_url="http://127.0.0.1:9/v1",
+                              strata_model="strata-model")
+        chunks = list(stream_chat(cfg, [{"role": "user", "content": "hi"}]))
+        self.assertTrue(any(c["type"] == "text" for c in chunks))
+        self.assertEqual(_FakeLLM.requests[-1]["body"]["model"], "local-model")
+
+    def test_no_healthy_provider_error(self):
+        cfg = AssistantConfig(base_url="http://127.0.0.1:9/v1", model="offline")
+        with self.assertRaisesRegex(AssistantError, "No AI provider is currently reachable"):
+            list(stream_chat(cfg, [{"role": "user", "content": "hi"}]))
 
     def test_provider_error_becomes_error_event(self):
         _FakeLLM.status = 404
