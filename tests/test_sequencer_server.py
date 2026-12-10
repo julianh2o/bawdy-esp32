@@ -57,19 +57,27 @@ class TestWebServer(unittest.TestCase):
         self.assertEqual(self.get("/js/patterns.js")[0], 200)
 
     def test_interface_v3_layout(self) -> None:
-        """The Interface stages on deck and sends from one button; the old Lights checkboxes/Run flow are gone."""
+        """The Interface stages on deck by clicking slots and sends from one button; the deck checkboxes,
+        the Load to deck button and the setup links are gone."""
         _, html = self.get("/interface")
-        for id_ in ("selp", "board", "send-btn", "load-btn", "scene-save-btn", "scene-saveas-btn", "scene-delete-btn",
+        for id_ in ("selp", "board", "send-btn", "sel-clear-btn", "live-dot", "tint-deck", "tint-live",
+                    "scene-save-btn", "scene-saveas-btn", "scene-delete-btn",
                     "deck-clear-btn", "stop-all-btn", "ed-scrim", "new-btn", "ask-ai-btn"):
             self.assertIn(f'id="{id_}"', html)
-        for gone in ("run-btn", "refresh-btn", "save-scene-btn"):
+        for gone in ("run-btn", "refresh-btn", "save-scene-btn", "load-btn"):
             self.assertNotIn(f'id="{gone}"', html)
         _, js = self.get("/js/patterns.js")
         self.assertIn("lightd.deck", js)  # the deck lives in localStorage
         self.assertIn("/activate", js)  # Send on an unmodified scene activates it
         self.assertNotIn('"PATCH"', js)  # no live param PATCHes any more
+        self.assertNotIn("deckOn", js)  # the orange deck boxes are gone: deck slots are clicked directly
         _, config = self.get("/js/config.js")
         self.assertIn("function wledLink", config)  # setup: IP links to the board's WLED page
+        # Setup is hidden from the UI: no gear on the Interface, no Setup link or needs-setup banner on the dashboard.
+        _, dash = self.get("/")
+        self.assertNotIn('href="/config"', dash)
+        self.assertNotIn("setup-banner", dash)
+        self.assertNotIn('href="/config"', html)
 
     def test_no_traversal_or_unknown_files(self) -> None:
         self.assertEqual(self.get("/index.html")[0], 404)

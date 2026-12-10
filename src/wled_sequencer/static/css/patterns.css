@@ -2,7 +2,8 @@
  * Interface (/interface). Builds on config.css tokens and components.
  *
  * Layout: Scenes + Library on the left; on the right the Selected panel, then the board: one grid row per strip,
- * [deck box] [on-deck slot] [arrow / sticky Send] [light].
+ * [on-deck slot] [arrow / sticky Send] [light]. The deck half carries a warm staging tint, the Lights half a
+ * darker live surface; the Send rail sits between them as the seam.
  */
 
 [hidden] { display: none !important; }
@@ -23,6 +24,9 @@
 .check { display: inline-flex; align-items: center; gap: 4px; }
 .tag:empty { display: none; }
 .tag.lib { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+/* The one selected marker, wherever the selection came from (library item, deck slot, live row). */
+.tag.sel-on { background: var(--accent); color: var(--accent-text); border-color: transparent; font-size: 9px; padding: 0 5px; }
+.pe-item.sel, .dk.sel, .pe-chan.sel { outline: 2px solid var(--accent); outline-offset: -1px; }
 .err { color: var(--err); }
 
 /* ---------- library & scenes ---------- */
@@ -63,13 +67,13 @@
 .selp-canvas { display: block; width: 100%; height: 30px; border-radius: 6px; background: #07080a; }
 .selp-sub { font-size: 12px; color: var(--muted); }
 .selp-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 2px; }
-.selp-load { margin-left: auto; }
 .selp-side { min-width: 0; }
 .selp-params-head { margin-bottom: 8px; }
 .selp .pe-param-name { max-width: 170px; }
 .selp.empty { grid-template-columns: minmax(0, 1fr); }
 .selp.empty .selp-side,
 .selp.empty .selp-canvas,
+.selp.empty #sel-clear-btn,
 .selp.empty .selp-actions > :not(#new-btn) { display: none; }
 .selp.empty .selp-sub { font-size: 13px; padding: 6px 0 2px; }
 .wiz { display: flex; gap: 6px; align-items: flex-end; }
@@ -105,15 +109,31 @@
 .board {
   padding: 10px 12px 12px;
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) 84px minmax(0, 1.15fr);
+  grid-template-columns: minmax(0, 1fr) 84px minmax(0, 1.15fr);
   column-gap: 6px;
   row-gap: 4px;
   align-items: center;
+  /* The two halves' surfaces: a warm staging tint vs a darker live one (derived from the shared tokens). */
+  --deck-tint: color-mix(in srgb, var(--warn-soft) 65%, var(--surface));
+  --live-tint: color-mix(in srgb, var(--surface-2) 80%, #000);
 }
+/* Full-height tint backs (grid-row span set by patterns.js); everything else paints above them. */
+.board-tint { position: relative; z-index: 0; pointer-events: none; border-radius: 10px; align-self: stretch; }
+.tint-deck { grid-column: 1; background: var(--deck-tint); }
+.tint-live { grid-column: 3; background: var(--live-tint); }
+.board-head, .dk, .dk-arrow, .pe-chan, .grp-head, .grp-note, .board-empty { position: relative; z-index: 1; }
 .board-head { display: flex; align-items: center; gap: 8px; grid-row: 1; min-height: 30px; flex-wrap: wrap; }
 .board-head h2 { margin: 0; }
-.bh-deck { grid-column: 1 / 3; }
-.bh-lights { grid-column: 4; }
+.bh-deck { grid-column: 1; }
+.bh-lights { grid-column: 3; }
+/* The LIVE dot: pulsing green while output reaches the strips, still while it doesn't. */
+.live-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--border-strong); flex: none; }
+.live-dot.on { background: var(--ok); animation: live-pulse 1.8s ease-in-out infinite; }
+@keyframes live-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 45%, transparent); }
+  50% { box-shadow: 0 0 0 5px transparent; opacity: 0.75; }
+}
+@media (prefers-reduced-motion: reduce) { .live-dot.on { animation: none; } }
 .deck-scene { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .deck-scene strong { color: var(--text); font-family: var(--mono); font-weight: 600; }
 .deck-mod { color: var(--warn); }
@@ -122,7 +142,7 @@
 #stop-all-btn:hover:not(:disabled) { background: var(--err-soft); }
 
 /* The Send rail spans every row of the gutter column (grid-row set by patterns.js); the button sticks in it. */
-.send-rail { grid-column: 3; grid-row: 1; align-self: stretch; display: flex; flex-direction: column; align-items: center;
+.send-rail { grid-column: 2; grid-row: 1; align-self: stretch; display: flex; flex-direction: column; align-items: center;
              pointer-events: none; z-index: 2; }
 .send-btn { position: sticky; top: 12px; pointer-events: auto; white-space: nowrap; padding: 5px 10px; font-size: 13px;
             box-shadow: 0 0 0 4px var(--surface); }
@@ -135,22 +155,24 @@
   margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
 }
 .grp-head strong { font-size: 13px; }
-.grp-note { grid-column: 2 / -1; grid-row: var(--r); }
+.grp-note { grid-column: 1 / -1; grid-row: var(--r); }
 
 .dk-row { display: contents; }
 .dk-row > * { grid-row: var(--r); }
-.dk-chk { grid-column: 1; margin: 0; justify-self: center; accent-color: var(--warn); width: 15px; height: 15px; }
 .dk {
-  grid-column: 2;
+  grid-column: 1;
   display: flex; align-items: center; gap: 6px; min-height: 36px; padding: 4px 6px; min-width: 0;
   border-radius: 6px; border: 1px dashed var(--border-strong);
 }
 .dk.empty { color: var(--muted); font-size: 11px; justify-content: center; }
 .dk.staged { border-style: solid; background: var(--surface-2); cursor: pointer; }
 .dk.staged:hover { border-color: var(--muted); }
-.dk.match { border-color: var(--warn); background: var(--warn-soft); }
-.dk.empty.match { border-style: dashed; }
-.dk.sel { box-shadow: 0 0 0 2px var(--warn); }
+/* An empty slot with something selected: clickable, with a ghost "put <name> here" on hover. */
+.dk.empty.placeable { cursor: pointer; }
+.dk.empty.placeable:hover { border-color: var(--accent); color: var(--accent); }
+.dk.empty .dk-hint { display: none; }
+.dk.empty.placeable:hover .dk-hint { display: inline; }
+.dk.empty.placeable:hover .dk-blank { display: none; }
 .dk:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .dk-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .dk-name { font-size: 12px; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -159,11 +181,11 @@
 canvas.mini { display: block; width: 100%; height: 8px; border-radius: 3px; background: #07080a; }
 .dk-x { padding: 0 7px; height: 24px; flex: none; font-size: 15px; line-height: 1; }
 .dk-x:hover:not(:disabled) { color: var(--err); }
-.dk-arrow { grid-column: 3; text-align: center; color: var(--border-strong); font-size: 17px; line-height: 1; }
+.dk-arrow { grid-column: 2; text-align: center; color: var(--border-strong); font-size: 17px; line-height: 1; }
 .dk-arrow.on { color: var(--accent); }
 
 .pe-chan {
-  grid-column: 4;
+  grid-column: 3;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -172,7 +194,6 @@ canvas.mini { display: block; width: 100%; height: 8px; border-radius: 3px; back
   min-width: 0;
   border-radius: 6px;
 }
-.pe-chan.sel { background: var(--accent-soft); }
 /* Name, then what's playing, then a thin live bar */
 .pe-chan-text { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; flex: 1; line-height: 1.3; }
 .pe-chan-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -354,23 +375,22 @@ body.modal-open { overflow: hidden; }
   .pe-pick { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .pe-pick select { flex: 1 1 140px; min-width: 0; }
   .selp { grid-template-columns: minmax(0, 1fr); padding: 12px; }
-  .selp-load { margin-left: 0; flex: 1 1 100%; }
 
   .board { display: block; padding: 10px; }
+  .board-tint { display: none; }  /* the tints move onto each row's slot and light */
   .board-head { margin-bottom: 4px; }
   .bh-lights { margin-top: 6px; }
   .grp-head { margin-top: 10px; padding-top: 8px; }
-  .grp-note { padding: 4px 0 4px 28px; }
+  .grp-note { padding: 4px 0 4px 4px; }
   .dk-row {
-    display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 4px 6px; align-items: center;
+    display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; align-items: center;
     padding: 6px 0; border-top: 1px solid var(--border);
   }
   .grp-head + .dk-row { border-top: 0; }
   .dk-row > * { grid-row: auto; }
-  .dk-chk { grid-column: 1; grid-row: 1; }
-  .dk { grid-column: 2; grid-row: 1; }
+  .dk, .dk.staged { grid-column: 1; grid-row: 1; background: var(--deck-tint); border-radius: 6px; }
   .dk-arrow { display: none; }
-  .pe-chan { grid-column: 2; grid-row: 2; padding: 2px 4px; }
+  .pe-chan { grid-column: 1; grid-row: 2; padding: 2px 4px; background: var(--live-tint); border-radius: 6px; }
 
   .send-rail {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;

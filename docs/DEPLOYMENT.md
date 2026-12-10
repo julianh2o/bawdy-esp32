@@ -5,7 +5,7 @@ Two images, published to Docker Hub and run together by `docker-compose.yaml`:
 | Service / container | Image | Dockerfile | Purpose |
 |---|---|---|---|
 | `daemon` / `bawdy-lights-daemon` | `julianh2o/bawdy-lights-daemon` | `Dockerfile.daemon` | **lightd**: runs Lua patterns on WLED channels, owns the configuration. REST API on port 8765, DDP to the boards. |
-| `web` / `bawdy-lights-web` | `julianh2o/bawdy-lights-web` | `Dockerfile.web` | Browser UI on port 8080: the pattern editor (runs and scenes) at `/`, setup at `/config` (the gear icon). Proxies `/engine/*` to lightd. |
+| `web` / `bawdy-lights-web` | `julianh2o/bawdy-lights-web` | `Dockerfile.web` | Browser UI on port 8080: the pattern editor (runs and scenes) at `/`, setup at `/config` (no longer linked from the UI; open the URL directly). Proxies `/engine/*` to lightd. |
 | `sim` / `bawdy-lights-sim` (profile) | `bawdy-lights-sim` (local build only) | `Dockerfile.daemon --target sim` | Parked: the old universe/patch simulator. Doesn't work with lightd. |
 
 ## 1. Prepare the network and boards

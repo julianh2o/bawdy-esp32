@@ -3,9 +3,10 @@
  * strips.
  *
  *  - Selected panel: a working copy of one pattern (code, params, brightness). Clicking a Library pattern, a deck
- *    line or a ▶ run on a light selects it. Edits only touch the copy until "Load to deck".
- *  - On deck: one line per strip, kept in localStorage. Nothing reaches the strips until Send. The orange deck boxes
- *    choose which lines "Load to deck" fills; staging a scene replaces the whole deck.
+ *    line or a ▶ run on a light selects it; the ✕ in its header or Esc deselects. Edits only touch the copy.
+ *  - On deck: one line per strip, kept in localStorage. Nothing reaches the strips until Send. Click an empty deck
+ *    slot to place the selected pattern on it (the selection stays, so you can fill several strips in a row); click
+ *    a staged slot to select it; its × clears it. Staging a scene replaces the whole deck.
  *  - Send: one POST /runs per group of identical lines (or POST /scenes/<name>/activate when the deck is exactly a
  *    saved scene). Lines already matching what's playing are skipped.
  *  - Editor modal: the CodeMirror editor, the full preview and the assistant chat, all on the working copy.
@@ -41,7 +42,6 @@ const S = {
   //                    base: {name, code, params, brightness}, builtin, modified}
   sel: null,
   deck: {}, // target -> {pattern, code (unsaved source, or null for the library pattern), params, brightness, from}
-  deckOn: new Set(), // the orange deck boxes: where "Load to deck" lands
   deckScene: null, // the scene the deck was staged from (shown as "scene: x · modified")
   sentCode: new Map(), // run id -> source, for ad-hoc runs this page started (lightd doesn't report run source)
   scenePick: "", // the scene picked in the narrow-screen dropdown
@@ -149,7 +149,7 @@ function confirmDiscard() {
   if (!s || !codeChanged(s)) return true;
   if (S.sources.get(s.name) === s.code) return true;
   if (Object.values(S.deck).some((l) => l?.code === s.code)) return true;
-  return confirm(`Discard the code changes to ${s.name}? Load it to deck or save it to the library to keep them.`);
+  return confirm(`Discard the code changes to ${s.name}? Put it on a deck line or save it to the library to keep them.`);
 }
 
 async function patternSource(name) {
@@ -219,10 +219,6 @@ async function selectDeck(target) {
   if (code === null) {
     try { code = await patternSource(line.pattern); } catch (e) { banner(`Could not open ${line.pattern}: ${e.message}`, "err"); return; }
   }
-  // Tick every deck line holding the same pattern (and code) with the same param values.
-  S.deckOn = new Set(Object.entries(S.deck).filter(([, l]) => l && l.pattern === line.pattern && l.code === line.code &&
-    sameParams(l.params, line.params, schemaFor(line.pattern))).map(([t]) => t));
-  saveDeck();
   const ch = channel(target);
   setSel(makeSel({ name: line.pattern, source: "deck", target, code, params: line.params, brightness: line.brightness ?? 1,
     from: line.from }), { count: ch?.length, reversed: ch?.reversed });
@@ -236,11 +232,15 @@ async function selectLive(target) {
     try { code = await patternSource(run.pattern); } catch (e) { banner(`Could not open ${run.pattern}: ${e.message}`, "err"); return; }
   }
   if (code == null) return; // ad-hoc code started elsewhere: lightd doesn't hand its source out
-  S.deckOn = new Set(run.targets.filter((t) => channel(t)));
-  saveDeck();
   const ch = channel(target);
   setSel(makeSel({ name: run.pattern || "untitled", source: "live", target, scene: run.scene, code, params: run.params || {},
     brightness: ch?.brightness ?? 1 }), { count: ch?.length, reversed: ch?.reversed });
+}
+
+// Deselect: the ✕ on the Selected panel or Esc. Edits are guarded like any other selection change.
+function deselect() {
+  if (!S.sel || !confirmDiscard()) return;
+  setSel(null);
 }
 
 async function newPattern() {
@@ -259,7 +259,7 @@ async function newPattern() {
 function loadExample(ex) {
   if (!confirmDiscard()) return;
   setSel(makeSel({ name: ex.name, source: "new", code: ex.source }));
-  banner(`Loaded example ${ex.name}. Load it to deck to try it, or save it to the library to keep it.`, "ok", 3500);
+  banner(`Loaded example ${ex.name}. Click an empty deck slot to try it, or save it to the library to keep it.`, "ok", 3500);
 }
 
 // ---------- the Selected panel ----------
@@ -279,7 +279,7 @@ function renderSelected() {
     $("sel-name").textContent = "";
     $("sel-tag").textContent = "";
     $("sel-dirty").textContent = "";
-    $("sel-sub").textContent = "Pick a Library pattern, click a deck line, or click ▶ on a light to select it here.";
+    $("sel-sub").textContent = "Pick a pattern from the library, a deck slot, or a playing strip.";
     $("params-form").replaceChildren();
     updateSelButtons();
     return;
@@ -290,7 +290,7 @@ function renderSelected() {
   $("sel-tag").className = `tag ${kind}`;
   const where = {
     library: () => `saved in the library${s.modified ? " (edited built-in)" : s.builtin ? " (built-in)" : ""} · defaults loaded`,
-    deck: () => `from ${chName(s.target)}'s deck line${s.from ? ` (${s.from})` : ""} · ${plural(S.deckOn.size, "matching line")} ticked`,
+    deck: () => `from ${chName(s.target)}'s deck line${s.from ? ` (${s.from})` : ""}`,
     live: () => `playing on ${chName(s.target)}${s.scene ? ` · scene ${s.scene}` : ""}`,
     new: () => "not in the library yet · Save to library to keep it",
   }[s.source]();
@@ -313,11 +313,6 @@ function updateSelMarkers() {
 
 function updateSelButtons() {
   const s = S.sel;
-  const n = S.deckOn.size;
-  const compiles = !s || S.preview.ok || S.preview.compile === null;
-  $("load-btn").disabled = !s || !n || !compiles;
-  $("load-btn").textContent = n ? `Load to deck (${n}) ↓` : "Load to deck ↓";
-  $("load-btn").title = !n ? "Tick the orange deck boxes to choose where it goes" : !compiles ? "Fix the code first" : "";
   const overwrite = s?.source === "library" && s.name === s.base.name;
   for (const id of ["save-lib-btn", "save-btn"]) {
     const b = $(id);
@@ -433,21 +428,23 @@ function resetParams() {
   updateSelMarkers();
 }
 
-// ---------- Load to deck / Save to library ----------
+// ---------- place on a deck line / Save to library ----------
 
-function loadToDeck() {
+// Clicking an empty deck slot writes the working copy onto that line. The selection stays, so several
+// strips can be filled in a row. Replacing a staged line goes through its ×, then a click.
+function placeOn(target) {
   const s = S.sel;
-  if (!s || !S.deckOn.size) return;
+  if (!s) return;
   if (S.preview.compile && !S.preview.ok) { banner("The code doesn't compile yet; fix it in the editor first.", "err"); return; }
+  const ch = channel(target);
+  if (ch && !ch.on_board) return;
   const edited = codeChanged(s) || paramsChanged(s);
   const from = s.source === "new" ? "new" : edited ? "edited" : s.source === "library" ? "library" : "copied";
   const code = unsavedCode(s) ? s.code : null;
-  for (const t of S.deckOn) {
-    S.deck[t] = { pattern: s.name, code, params: { ...s.params }, brightness: s.brightness, from };
-  }
+  S.deck[target] = { pattern: s.name, code, params: { ...s.params }, brightness: s.brightness, from };
   saveDeck();
   renderBoard(true);
-  banner(`Loaded ${s.name} onto ${plural(S.deckOn.size, "deck line")}. Send ▶ to play it.`, "ok", 2500);
+  banner(`Placed ${s.name} on ${chName(target)}'s deck line. Send ▶ to play it.`, "ok", 2500);
 }
 
 async function saveToLibrary() {
@@ -845,10 +842,11 @@ function renderLibrary() {
   const current = S.sel?.source === "library" ? S.sel.name : null;
   const item = (p) =>
     el("button", {
-      class: `pe-item${p.name === current ? " current" : ""}`, type: "button",
+      class: `pe-item${p.name === current ? " current sel" : ""}`, type: "button",
       onclick: () => selectLibrary(p.name),
       title: p.error ? p.error.message : `Select ${p.name}`,
     }, p.name,
+    p.name === current ? el("span", { class: "tag sel-on" }, "selected") : null,
     p.modified ? el("span", { class: "tag", title: "Your edited copy is used instead of the built-in" }, "edited") : null,
     p.error ? el("span", { class: "tag err" }, "error") : null);
   $("library-list").replaceChildren(
@@ -932,7 +930,7 @@ function saveDeck() {
   try {
     const runIds = new Set(S.runs.map((r) => r.id));
     localStorage.setItem(DECK_KEY, JSON.stringify({
-      deck: S.deck, on: [...S.deckOn], scene: S.deckScene,
+      deck: S.deck, scene: S.deckScene,
       sent: [...S.sentCode].filter(([id]) => runIds.has(id) || !S.runs.length),
     }));
   } catch { /* storage unavailable or full */ }
@@ -942,7 +940,7 @@ function loadDeck() {
   try {
     const d = JSON.parse(localStorage.getItem(DECK_KEY) || "{}");
     S.deck = d.deck && typeof d.deck === "object" ? d.deck : {};
-    S.deckOn = new Set(Array.isArray(d.on) ? d.on : []);
+    // Stored "on" (the old orange deck boxes) is ignored: deck slots are clicked directly now.
     S.deckScene = d.scene || null;
     S.sentCode = new Map(Array.isArray(d.sent) ? d.sent : []);
   } catch { /* start empty */ }
@@ -1009,7 +1007,7 @@ function sceneEntriesOrExplain() {
       `(click the deck line, then Save to library), then save the scene.\n\nUnsaved code on: ${unsaved.map(chName).join(", ")}`);
     return null;
   }
-  if (!entries.length) { banner("The deck is empty: load something onto it first.", "err"); return null; }
+  if (!entries.length) { banner("The deck is empty: select a pattern, then click a deck slot.", "err"); return null; }
   return entries;
 }
 
@@ -1140,14 +1138,14 @@ function pendingTargets() {
 
 function renderBoard(force = false) {
   const sig = JSON.stringify([S.online, S.controllers, S.runs.map((r) => [r.id, r.targets, r.pattern, r.scene, r.params, !!r.error]),
-    S.deck, [...S.deckOn], S.deckScene, S.sel && [S.sel.source, S.sel.target], [...S.sources.keys()].length, S.scenes.map((s) => s.name)]);
+    S.deck, S.deckScene, S.sel && [S.sel.source, S.sel.target, S.sel.name], [...S.sources.keys()].length, S.scenes.map((s) => s.name)]);
   if (!force && sig === S.boardSig) return;
   S.boardSig = sig;
   const rows = [];
   if (!S.online) {
     rows.push(el("div", { class: "board-empty" }, "lightd isn't reachable."));
   } else if (!S.controllers.length) {
-    rows.push(el("div", { class: "board-empty" }, "No controllers. Adopt boards on the ", el("a", { href: "/config" }, "setup page"), "."));
+    rows.push(el("div", { class: "board-empty" }, "No controllers."));
   } else {
     for (const c of S.controllers) {
       rows.push(el("div", { class: "grp-head" },
@@ -1163,9 +1161,11 @@ function renderBoard(force = false) {
   }
   $("board-rows").replaceChildren(...rows);
   // Every row gets an explicit grid row (--r), so the Send rail can span the whole gutter column and the
-  // button stays sticky in it while the arrows sit underneath.
+  // button stays sticky in it while the arrows sit underneath. The two tints span the same rows behind everything.
   rows.forEach((r, i) => r.style.setProperty("--r", String(i + 2)));
   $("send-rail").style.gridRow = `1 / span ${rows.length + 1}`;
+  $("tint-deck").style.gridRow = `1 / span ${rows.length + 1}`;
+  $("tint-live").style.gridRow = `1 / span ${rows.length + 1}`;
   renderDeckHead();
   updateSendButton();
   ensureSources();
@@ -1176,27 +1176,16 @@ function stripRow(ch) {
   const usable = ch.on_board;
   const line = S.deck[t];
   const run = runOn(t);
-  const on = S.deckOn.has(t);
   const pending = usable && line && !lineMatches(t, line);
-  const isSel = S.sel?.source === "deck" && S.sel.target === t;
+  const isSel = (S.sel?.source === "deck" || S.sel?.source === "live") && S.sel.target === t;
   const name = ch.name || ch.segment_name || `Ch ${ch.number}`;
-
-  const box = el("input", {
-    type: "checkbox", class: "dk-chk", checked: on, disabled: !usable,
-    title: usable ? `Load to deck fills ${name}` : "This channel isn't on the board",
-    "aria-label": `Deck line for ${name}: Load to deck fills it`,
-    onchange: (e) => {
-      e.target.checked ? S.deckOn.add(t) : S.deckOn.delete(t);
-      saveDeck();
-      updateSelButtons();
-      renderBoard(true);
-      if (S.sel?.source === "deck") renderSelected();
-    },
-  });
+  // An empty slot is clickable only while something is selected; the selection stays after a place,
+  // so several empty slots can be filled in a row.
+  const placeable = !line && !!S.sel && usable;
 
   const slot = line
     ? el("div", {
-        class: `dk staged${on ? " match" : ""}${isSel ? " sel" : ""}`, role: "button", tabindex: 0,
+        class: `dk staged${isSel && S.sel.source === "deck" ? " sel" : ""}`, role: "button", tabindex: 0,
         title: `${line.pattern} · click to select it`,
         onclick: (e) => { if (!e.target.closest("button")) selectDeck(t); },
         onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); selectDeck(t); } },
@@ -1204,6 +1193,7 @@ function stripRow(ch) {
       el("div", { class: "dk-main" },
         el("span", { class: "dk-name" }, line.pattern,
           el("span", { class: "muted small" }, ` · ${line.from || "on deck"}`),
+          isSel && S.sel.source === "deck" ? el("span", { class: "tag sel-on" }, "selected") : null,
           line.code ? el("span", { class: "tag warn dk-unsaved", title: "Unsaved code: Send plays it, but it can't go in a scene until it's saved to the library" }, "unsaved") : null,
           (line.brightness ?? 1) < 1 ? el("span", { class: "muted small" }, ` · ${Math.round(line.brightness * 100)}%`) : null),
         miniCanvas({ pattern: line.code ? null : line.pattern, code: line.code, params: line.params, count: ch.length, reversed: ch.reversed })),
@@ -1211,7 +1201,16 @@ function stripRow(ch) {
         class: "btn btn-small btn-ghost dk-x", type: "button", title: `Empty ${name}'s deck line (Send leaves this strip alone)`,
         "aria-label": `Empty ${name}'s deck line`, onclick: () => unstage(t),
       }, "×"))
-    : el("div", { class: `dk empty${on ? " match" : ""}` }, !usable ? "" : on ? "ticked · Load to deck fills this" : "empty");
+    : el("div", {
+        class: `dk empty${placeable ? " placeable" : ""}`,
+        role: placeable ? "button" : undefined, tabindex: placeable ? 0 : undefined,
+        title: !usable ? "This channel isn't on the board" : placeable ? `Put ${S.sel.name} on ${name}` : "Select a pattern first",
+        "aria-label": placeable ? `Put ${S.sel.name} on ${name}` : undefined,
+        onclick: placeable ? () => placeOn(t) : undefined,
+        onkeydown: placeable ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); placeOn(t); } } : undefined,
+      },
+      el("span", { class: "dk-blank" }, usable ? "empty" : ""),
+      placeable ? el("span", { class: "dk-hint" }, `put ${S.sel.name} here`) : null);
 
   const arrow = el("div", {
     class: `dk-arrow${pending ? " on" : ""}`,
@@ -1219,9 +1218,10 @@ function stripRow(ch) {
     "aria-hidden": "true",
   }, pending ? "➜" : "→");
 
-  const light = el("div", { class: `pe-chan${usable ? "" : " disabled"}${S.sel?.source === "live" && S.sel.target === t ? " sel" : ""}`, title: t },
+  const light = el("div", { class: `pe-chan${usable ? "" : " disabled"}${isSel && S.sel.source === "live" ? " sel" : ""}`, title: t },
     el("span", { class: "pe-chan-text" },
-      el("span", { class: "pe-chan-name", title: name }, name),
+      el("span", { class: "pe-chan-name" }, name,
+        isSel && S.sel.source === "live" ? el("span", { class: "tag sel-on" }, "selected") : null),
       run ? playingTag(run, t) : el("span", { class: "idle" }, usable ? "off" : ""),
       run ? miniCanvas({ pattern: run.pattern, code: run.pattern ? null : S.sentCode.get(run.id) ?? null, params: run.params, count: ch.length, reversed: ch.reversed }, "live-bar") : null),
     el("span", { class: "meta" }, usable
@@ -1235,7 +1235,7 @@ function stripRow(ch) {
       onclick: () => stopTargets([t]),
     }, "×") : el("span", { class: "pe-stop-slot" }));
 
-  return el("div", { class: `dk-row${usable ? "" : " disabled"}`, dataset: { target: t } }, box, slot, arrow, light);
+  return el("div", { class: `dk-row${usable ? "" : " disabled"}`, dataset: { target: t } }, slot, arrow, light);
 }
 
 // "▶ pattern · scene" on a playing strip; click it to select the live run.
@@ -1380,11 +1380,20 @@ async function pollStatus() {
     pill.className = s.output === false ? "pill warn" : "pill ok";
     pill.textContent = `lightd · ${s.output === false ? "output off" : `${Math.round(s.actual_fps)} fps`} · ${s.controllers.online}/${s.controllers.total} online`;
     showOutput(s.output);
+    updateLiveDot(true, s.output !== false);
   } catch {
     S.online = false;
     pill.className = "pill err";
     pill.textContent = "lightd offline";
+    updateLiveDot(false, false);
   }
+}
+
+// The pulsing green dot on the Lights header: green while output is live, still while it isn't.
+function updateLiveDot(online, live) {
+  const dot = $("live-dot");
+  dot.classList.toggle("on", online && live);
+  dot.title = !online ? "lightd offline" : live ? "live output: what's on the Lights side is on the strips" : "output is off: nothing is reaching the strips";
 }
 
 async function refreshLive() {
@@ -1436,8 +1445,6 @@ async function bootstrap() {
     extraKeys: {
       "Ctrl-S": () => saveToLibrary(),
       "Cmd-S": () => saveToLibrary(),
-      "Ctrl-Enter": () => loadToDeck(),
-      "Cmd-Enter": () => loadToDeck(),
       Tab: (cm) => cm.replaceSelection("  "),
     },
   });
@@ -1461,14 +1468,20 @@ async function bootstrap() {
   $("wiz-close").addEventListener("click", () => toggleWiz(false));
   $("save-lib-btn").addEventListener("click", saveToLibrary);
   $("save-btn").addEventListener("click", saveToLibrary);
-  $("load-btn").addEventListener("click", loadToDeck);
+  $("sel-clear-btn").addEventListener("click", deselect);
   $("params-reset").addEventListener("click", resetParams);
   $("delete-btn").addEventListener("click", deletePattern);
   $("ed-reset-btn").addEventListener("click", resetCode);
   $("ed-done").addEventListener("click", closeEditor);
   $("ed-close").addEventListener("click", closeEditor);
   $("ed-scrim").addEventListener("mousedown", (e) => { if (e.target === e.currentTarget) closeEditor(); });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && modalOpen()) closeEditor(); });
+  // Esc: the editor keeps its own; the ✨ Ask AI box keeps its own (it stops propagation); otherwise deselect.
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (modalOpen()) { closeEditor(); return; }
+    if (!$("wiz").hidden) return;
+    deselect();
+  });
   $("name-input").addEventListener("input", () => {
     if (!S.sel) return;
     S.sel.name = $("name-input").value.trim().toLowerCase() || "untitled";
