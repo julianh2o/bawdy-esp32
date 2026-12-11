@@ -79,6 +79,30 @@ class TestWebServer(unittest.TestCase):
         self.assertNotIn("setup-banner", dash)
         self.assertNotIn('href="/config"', html)
 
+    def test_app_icons_and_manifest_at_root(self) -> None:
+        want = {
+            "/favicon.svg": "image/svg+xml",
+            "/favicon.ico": "image/x-icon",
+            "/apple-touch-icon.png": "image/png",
+            "/icon-192.png": "image/png",
+            "/icon-512.png": "image/png",
+            "/manifest.webmanifest": "application/manifest+json",
+        }
+        for path, ctype in want.items():
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.app.port}{path}", timeout=5) as resp:
+                self.assertEqual(resp.status, 200, path)
+                self.assertEqual(resp.headers.get_content_type(), ctype, path)
+                body = resp.read()
+            if path == "/manifest.webmanifest":
+                manifest = json.loads(body)
+                self.assertEqual(manifest["start_url"], "/")
+                self.assertEqual([i["src"] for i in manifest["icons"]], ["/icon-192.png", "/icon-512.png"])
+        for path in ("/", "/interface", "/config", "/logs"):
+            status, html = self.get(path)
+            self.assertEqual(status, 200, path)
+            self.assertIn('<link rel="icon" type="image/svg+xml" href="/favicon.svg">', html, path)
+            self.assertIn('<link rel="manifest" href="/manifest.webmanifest">', html, path)
+
     def test_no_traversal_or_unknown_files(self) -> None:
         self.assertEqual(self.get("/index.html")[0], 404)
         self.assertIn(self.get("/../server.py")[0], (403, 404))

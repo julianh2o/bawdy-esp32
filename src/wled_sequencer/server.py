@@ -18,6 +18,10 @@ from wled_sequencer.assistant import AssistantConfig, AssistantError, build_mess
 from wled_sequencer.dashboard import Dashboard, DashboardError
 from wled_sequencer.music import Music, MusicError
 
+# Python's mimetypes doesn't know .webmanifest (and .ico varies with the host's /etc/mime.types): pin the app icon types.
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("image/x-icon", ".ico")
+
 MAX_BODY = 1_000_000  # bytes accepted from the browser on /api/assistant/chat
 
 
