@@ -63,9 +63,13 @@ class RenderLoop:
         now = time.time() if now is None else now
         assignments = self.runs.assignments()
         api_values, api_version = self.runs.api_values.snapshot()
+        ordinals: dict[Target, tuple[int, int]] = {}  # target -> (p.strip, p.strips): its place in its run
         for run in set(assignments.values()):
             run.apply_pending()
             run.pattern.set_api_values(api_values, api_version)
+            targets = list(run.targets)
+            for i, t in enumerate(targets):
+                ordinals[t] = (i, len(targets))
 
         for entry in self.registry.entries():
             controller = entry.controller
@@ -78,7 +82,10 @@ class RenderLoop:
                 if run is None:
                     continue
                 try:
-                    data = run.pattern.render(ch.length, now, entry.reversed(ch.index), rgbw=ch.bytes_per_pixel == 4)
+                    strip, strips = ordinals.get(target, (0, 1))
+                    data = run.pattern.render(
+                        ch.length, now, entry.reversed(ch.index), rgbw=ch.bytes_per_pixel == 4, strip=strip, strips=strips,
+                    )
                     run.last_frames[target] = data
                     run.error = None
                 except PatternError as e:

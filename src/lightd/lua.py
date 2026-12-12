@@ -93,8 +93,19 @@ class Pattern:
         """The p table the pattern currently sees."""
         return _from_lua(self._p) or {}
 
-    def render(self, count: int, t: float, reversed: bool = False, rgbw: bool = False) -> bytes:
-        """``count`` pixels as RGB bytes (w added to r, g, b), or RGBW bytes. Raises ``PatternError``."""
+    def render(
+        self, count: int, t: float, reversed: bool = False, rgbw: bool = False,
+        strip: int | None = None, strips: int | None = None,
+    ) -> bytes:
+        """``count`` pixels as RGB bytes (w added to r, g, b), or RGBW bytes. Raises ``PatternError``.
+
+        ``strip``/``strips`` set ``p.strip`` (this channel's 0-based ordinal in its run) and ``p.strips`` (the run's
+        channel count) for this render, so one pattern can offset or vary itself per strip.
+        """
+        if strip is not None:
+            self._p[b"strip"] = int(strip)
+        if strips is not None:
+            self._p[b"strips"] = int(strips)
         ok, data = self._rt[b"render"](self._env, int(count), float(t), self._p, bool(reversed), bool(rgbw))
         if not ok:
             raise PatternError(_from_lua(data) or "render failed")

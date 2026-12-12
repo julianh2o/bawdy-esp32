@@ -9,6 +9,9 @@
 -- is taken out of the color: w = min(r, g, b), subtracted from each, so whites and pastels use the white chip while
 -- saturated colors (no common part) stay on RGB. Returning w (even 0) turns that off.
 -- WHITE is true while rendering for LEDs with a white chip, for patterns that want to handle white themselves.
+-- p.strip / p.strips: which strip of its run this is (0-based) and how many strips the run drives, set by the host
+-- for every channel it renders (0 and 1 when there's no host value, e.g. the editor preview). Use them to offset
+-- or vary a pattern per strip, e.g. t + hash(p.strip) * 10. Not stable: the numbering follows the run's target order.
 
 local M = {}
 
@@ -178,6 +181,8 @@ function M.params(env, values)
       if p[k] == nil then p[k] = v end
     end
   end
+  if type(p.strip) ~= "number" then p.strip = 0 end
+  if type(p.strips) ~= "number" then p.strips = 1 end
   return p
 end
 

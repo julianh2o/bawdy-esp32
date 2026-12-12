@@ -114,6 +114,10 @@ end
 - Patterns are pure: there's no state between frames. Use `t`, plus `hash` or `noise` for randomness.
 - No `io`, `os`, `require` or `load`. Each frame has an instruction budget, so avoid heavy loops.
 - `WHITE` is true when the channel has white LEDs. Return `w` yourself only to take control of white.
+- `p.strip` is the channel's 0-based ordinal in its run (in the run's target order) and `p.strips` the number of
+  channels in the run; lightd sets them per channel every frame (the editor preview sees 0 and 1). Use them to
+  de-sync strips, e.g. `local t = t + hash(p.strip, 7) * 30`. The numbering isn't stable: it follows the order of the
+  run's targets, which changes when the run's targets do.
 
 ## Live values (api params)
 
