@@ -26,6 +26,8 @@ end
   - Return `r, g, b` as numbers in `0..1` (values outside are clamped). Optionally a 4th value `w` for white LEDs.
     Leave `w` out unless the user asks for white-LED control: white is then handled automatically.
 - Globals: `COUNT` (pixels on the strip), `WHITE` (true when the LEDs have a white chip).
+- `p.strip` / `p.strips`: this strip's 0-based ordinal in its run and the run's strip count (preview: 0 and 1). Use
+  them to de-sync strips, e.g. `t = t + hash(p.strip, 7) * 30`. Not stable across target changes.
 - Helpers (globals):
   - `hsv(h, s, v)` → r, g, b. h, s, v in 0..1; h wraps around, so `hsv(n / COUNT + t * 0.1, 1, 1)` is a moving rainbow.
   - `mix(a, b, k)` linear blend, `clamp(x, lo, hi)` (lo, hi default to 0, 1), `smoothstep(x)` for x in 0..1.

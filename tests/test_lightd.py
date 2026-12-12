@@ -360,6 +360,24 @@ class TestLoop(RunsTest):
         self.loop.step()
         self.assertEqual(payloads(self.tx.sent)[:3], bytes([255, 128, 0]))
 
+    def test_strip_ordinal_per_channel_in_run(self):
+        src = "function pixel(n, t, p) return p.strip / 2, p.strips / 4, 0 end"
+        self.runs.start(["a/3", "a/1"], source=src)  # ordinal follows the run's target order
+        self.loop.step()
+        frame = payloads(self.tx.sent)
+        self.assertEqual(frame[540 * 3:540 * 3 + 3], bytes([0, 128, 0]))  # a/3: strip 0 of 2
+        self.assertEqual(frame[:3], bytes([128, 128, 0]))  # a/1: strip 1 of 2
+        self.runs.start(["a/2"], source=src)  # its own run: strip 0 of 1
+        self.tx.clear()
+        self.loop.step()
+        self.assertEqual(payloads(self.tx.sent)[270 * 3:270 * 3 + 3], bytes([0, 64, 0]))
+
+    def test_strip_defaults_without_host_values(self):
+        from lightd.lua import Pattern
+        pat = Pattern("function pixel(n, t, p) return p.strip, p.strips, 0 end")
+        self.assertEqual(pat.render(1, 0.0), bytes([0, 255, 0]))
+        self.assertEqual(pat.params()["strips"], 1)
+
     def test_renders_runs_and_blacks_idle_channels(self):
         self.runs.start(["a/2"], source=RAMP)
         self.loop.step()
