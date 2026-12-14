@@ -1,6 +1,6 @@
-"""Web UI server: the dashboard (/), pattern editor (/interface), setup page (/config) and log (/logs) as static files,
-plus /engine/* proxied to lightd, the dashboard API (/api/dashboard, see dashboard.py) and the pattern assistant
-(/api/assistant, see assistant.py)."""
+"""Web UI server: the dashboard (/), pattern editor (/interface), setup page (/config), log (/logs) and magic wand
+(/wand) as static files, plus /engine/* proxied to lightd, the dashboard API (/api/dashboard, see dashboard.py) and
+the pattern assistant (/api/assistant, see assistant.py)."""
 
 from __future__ import annotations
 import json
@@ -260,6 +260,8 @@ class SequencerHandler(BaseHTTPRequestHandler):
             target = static_dir / "config.html"  # controller setup
         elif path == "/logs":
             target = static_dir / "logs.html"  # lightd's recent log
+        elif path == "/wand":
+            target = static_dir / "wand.html"  # magic wand: phone motion launches shockwaves along strips
         else:
             rel = path.lstrip("/")
             target = static_dir / rel

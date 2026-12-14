@@ -168,4 +168,27 @@ Writes answer `{"status": "ok", ...}` with the new value(s). For a high-rate fee
 send everything in one `PATCH` per update, and reuse the HTTP connection (keep-alive) rather than opening one per
 request. Bodies are limited to 256 KB.
 
+## Wand mode (`/wand`)
+
+The web UI's `/wand` page turns a phone into a magic wand: pump it left or right and a shockwave runs along the
+selected strips. It needs no endpoint of its own; it plays the built-in pattern `wand` and drives it through live
+values:
+
+| Key | Value | Written |
+|-----|-------|---------|
+| `wand.waves` | Up to 8 waves, newest last: `{"t0": unix seconds (lightd's clock), "dir": 1 or -1, "speed": strip lengths per second, "hue": 0..1, "chaos": 0..1, "seed": int}` | On every pump |
+| `wand.flips` | Booleans in the wand run's target order; `true` mirrors that strip (its "left" is index COUNT-1) | When the run (re)starts or a flip toggles |
+| `wand.ping` | Scratch value for clock sync: the page reads `updated` from the PUT's reply to estimate lightd's clock | On arm, then every 30 s |
+
+`dir = 1` starts at the strip's left end (index 0, or the far end when flipped) and travels right; `-1` the
+reverse. Waves end 6 s after `t0` or once they've left the strip. Pitching the phone up (relative to the home pose)
+speeds waves up from 0.4 to 4 strip lengths per second; the pad sets hue (x) and chaos (y). Done puts back what
+played before (re-activating the scene when the strips were all in one active scene) and deletes the three keys.
+Any program can launch a wave the same way:
+
+```sh
+curl -X POST $API/runs -d '{"targets": ["wled_01/1"], "pattern": "wand"}'
+curl -X PUT $API/values/wand.waves -d "{\"value\": [{\"t0\": $(date +%s.%N), \"dir\": 1, \"speed\": 1, \"hue\": 0.8, \"chaos\": 0, \"seed\": 1}]}"
+```
+
 More detail: `REFACTOR.md` (design and full endpoint list).

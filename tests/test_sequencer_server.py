@@ -56,6 +56,19 @@ class TestWebServer(unittest.TestCase):
         self.assertIn("/js/config.js", html)
         self.assertEqual(self.get("/js/patterns.js")[0], 200)
 
+    def test_wand_page(self) -> None:
+        status, html = self.get("/wand")
+        self.assertEqual(status, 200)
+        self.assertIn("/js/wand.js", html)
+        for id_ in ("picker", "picker-summary", "arm-btn", "home-btn", "pad", "pad-dot", "done-btn", "pitch-sim"):
+            self.assertIn(f'id="{id_}"', html)
+        status, js = self.get("/js/wand.js")
+        self.assertEqual(status, 200)
+        self.assertIn("./wand-detect.js", js)
+        self.assertEqual(self.get("/js/wand-detect.js")[0], 200)
+        self.assertEqual(self.get("/css/wand.css")[0], 200)
+        self.assertIn('href="/wand"', self.get("/")[1])  # linked from the dashboard
+
     def test_interface_v3_layout(self) -> None:
         """The Interface stages on deck by clicking slots and sends from one button; the deck checkboxes,
         the Load to deck button and the setup links are gone."""
