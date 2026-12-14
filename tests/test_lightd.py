@@ -196,7 +196,7 @@ class TestLua(unittest.TestCase):
         lib = PatternLibrary(REPO / "patterns", None, REPO / "patterns" / "examples")
         names = lib.names()
         # Only the built-ins scenes use stay in the library; the rest are examples now.
-        self.assertEqual(names, ["rainbow", "solid", "twinkle", "white"])
+        self.assertEqual(names, ["rainbow", "solid", "twinkle", "wand", "white"])
         for name in names:
             data = Pattern(lib.source(name)).render(50, 1.5)
             self.assertEqual(len(data), 150, name)

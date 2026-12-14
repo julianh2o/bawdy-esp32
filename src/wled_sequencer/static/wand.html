@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#202145">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Wand · Lights</title>
+  <link rel="stylesheet" href="/css/dashboard.css?v=1">
+  <link rel="stylesheet" href="/css/wand.css?v=1">
+</head>
+<body class="wand-page">
+  <header class="top">
+    <h1><span class="petal" aria-hidden="true">✿</span> Wand</h1>
+    <nav>
+      <a href="/">Lights</a>
+      <a href="/interface">Patterns</a>
+    </nav>
+  </header>
+
+  <main class="wand">
+    <div id="banner" class="banner" hidden></div>
+
+    <details id="picker" class="picker">
+      <summary id="picker-summary">Loading strips…</summary>
+      <div id="picker-list" class="picker-list"></div>
+    </details>
+
+    <div class="controls">
+      <button type="button" id="arm-btn" class="chip arm">Arm wand</button>
+      <button type="button" id="home-btn" class="chip" disabled>Reset home</button>
+      <div id="readout" class="readout" aria-live="polite">not armed</div>
+    </div>
+
+    <label id="sim" class="sim" hidden>
+      <span>No motion sensors: <kbd>←</kbd> <kbd>→</kbd> pump, pitch</span>
+      <input id="pitch-sim" type="range" min="0" max="60" step="1" value="20" aria-label="Simulated pitch (degrees)">
+      <output id="pitch-sim-out">20°</output>
+    </label>
+
+    <div id="pad" class="pad" role="slider" aria-label="Hue (left to right) and chaos (top to bottom)" tabindex="-1">
+      <div class="pad-noise" aria-hidden="true"></div>
+      <span class="pad-label calm" aria-hidden="true">calm</span>
+      <span class="pad-label wild" aria-hidden="true">wild</span>
+      <div id="pad-dot" class="pad-dot" aria-hidden="true"></div>
+    </div>
+
+    <button type="button" id="done-btn" class="chip done" disabled>Done</button>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/wand.js?v=1"></script>
+</body>
+</html>
