@@ -14,7 +14,7 @@ from wled import WledError
 
 from lightd.lua import PatternError
 from lightd.registry import Registry
-from lightd.runs import RunManager
+from lightd.runs import PlaneTest, RunManager
 from lightd.targets import Target
 
 DEFAULT_FPS = 30.0
@@ -62,6 +62,7 @@ class RenderLoop:
         self._sending = True
         now = time.time() if now is None else now
         assignments = self.runs.assignments()
+        overlays = self.runs.overlay_assignments()
         api_values, api_version = self.runs.api_values.snapshot()
         ordinals: dict[Target, tuple[int, int]] = {}  # target -> (p.strip, p.strips): its place in its run
         for run in set(assignments.values()):
@@ -70,6 +71,13 @@ class RenderLoop:
             targets = list(run.targets)
             for i, t in enumerate(targets):
                 ordinals[t] = (i, len(targets))
+        overlay_ordinals: dict[Target, tuple[int, int]] = {}
+        for ov in set(overlays.values()):
+            if isinstance(ov, PlaneTest):
+                ov.apply_pending()
+                ov.pattern.set_api_values(api_values, api_version)
+            for i, t in enumerate(ov.targets):
+                overlay_ordinals[t] = (i, len(ov.targets))
 
         for entry in self.registry.entries():
             controller = entry.controller
@@ -78,6 +86,13 @@ class RenderLoop:
             buffers: dict[int, bytes] = {}
             for ch in controller.channels:
                 target = Target(entry.id, ch.index)
+                ov = overlays.get(target)
+                if ov is not None and ch.length:
+                    data = self._render_overlay(ov, target, ch, entry, now, overlay_ordinals.get(target, (0, 1)))
+                    if data:
+                        level = self.runs.brightness(target) if isinstance(ov, PlaneTest) else 1.0
+                        buffers[ch.index] = scale(data, level)
+                    continue
                 run = assignments.get(target)
                 if run is None:
                     continue
@@ -98,6 +113,20 @@ class RenderLoop:
             except WledError:
                 pass
         self.frames += 1
+
+    @staticmethod
+    def _render_overlay(ov: Any, target: Target, ch: Any, entry: Any, now: float, ordinal: tuple[int, int]) -> bytes | None:
+        try:
+            data = ov.render(target, ch.length, now, entry.reversed(ch.index), ch.bytes_per_pixel == 4, *ordinal)
+        except PatternError as e:
+            if isinstance(ov, PlaneTest):
+                ov.record_error(e)
+                return ov.last_frames.get(target)
+            return None
+        if isinstance(ov, PlaneTest):
+            ov.last_frames[target] = data
+            ov.error = None
+        return data
 
     def _release_all(self) -> None:
         def release(controller: Any) -> None:

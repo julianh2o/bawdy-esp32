@@ -70,6 +70,9 @@ class Pattern:
         self._api_version: int | None = None
         self.values: dict[str, Any] = {}
         self._p = self._rt[b"params"](env, None)
+        self.has_plane = lua54.lua_type(env[b"plane"]) == "function"
+        self.has_pixel = lua54.lua_type(env[b"pixel"]) == "function"
+        self._plane_coords: dict[Any, tuple[Any, Any]] = {}
 
     def _has_params(self) -> bool:
         return lua54.lua_type(self._env[b"params"]) == "table"
@@ -107,6 +110,47 @@ class Pattern:
         if strips is not None:
             self._p[b"strips"] = int(strips)
         ok, data = self._rt[b"render"](self._env, int(count), float(t), self._p, bool(reversed), bool(rgbw))
+        if not ok:
+            raise PatternError(_from_lua(data) or "render failed")
+        return data
+
+    def set_plane_coords(self, key: Any, xs: list[float | None], ys: list[float | None]) -> None:
+        """LED positions for one channel of a plane: ``xs[n]``, ``ys[n]`` in 0..1, or None for unmapped LEDs.
+
+        Kept as Lua tables, so a frame doesn't convert them again. Call from the render thread.
+        """
+        L = self._L
+        self._plane_coords[key] = (
+            L.table_from([False if v is None else float(v) for v in xs]),
+            L.table_from([False if v is None else float(v) for v in ys]),
+        )
+
+    def clear_plane_coords(self) -> None:
+        self._plane_coords.clear()
+
+    def render_plane(
+        self, key: Any, count: int, t: float, reversed: bool = False, rgbw: bool = False,
+        strip: int | None = None, strips: int | None = None, width: float = 100.0, height: float = 100.0,
+        unmapped: float | None = None,
+    ) -> bytes:
+        """One channel of a plane (positions from ``set_plane_coords(key, ...)``), like ``render``.
+
+        Mapped LEDs get ``plane(x, y, t, p, n)`` (or ``pixel(n, t, p)`` when the pattern has no plane()),
+        unmapped ones are dark, or red at level ``unmapped``. ``p.width`` / ``p.height`` are the plane's size in cm.
+        """
+        coords = self._plane_coords.get(key)
+        if coords is None:
+            return bytes((4 if rgbw else 3) * count)
+        p = self._p
+        if strip is not None:
+            p[b"strip"] = int(strip)
+        if strips is not None:
+            p[b"strips"] = int(strips)
+        p[b"width"], p[b"height"] = float(width), float(height)
+        ok, data = self._rt[b"render_plane"](
+            self._env, int(count), coords[0], coords[1], float(t), p, bool(reversed), bool(rgbw),
+            None if unmapped is None else float(unmapped),
+        )
         if not ok:
             raise PatternError(_from_lua(data) or "render failed")
         return data

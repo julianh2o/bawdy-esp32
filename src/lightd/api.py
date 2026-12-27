@@ -14,8 +14,9 @@ from lightd import logs
 from lightd.config import ConfigError, ControllerStore
 from lightd.lua import RUNTIME_PATH, PatternError, Pattern
 from lightd.patterns import LibraryError, PatternLibrary
+from lightd.planes import MAX_GUIDE_BYTES, PlaneError, PlaneStore, channel_coords, resolve
 from lightd.registry import Registry
-from lightd.runs import RunManager
+from lightd.runs import OverlayConflict, RunManager
 from lightd.scenes import SceneError, SceneStore, is_active
 from lightd.segments import SegmentError, clean_segments, entry_status
 from lightd.targets import Target, TargetError
@@ -23,6 +24,15 @@ from lightd.targets import Target, TargetError
 log = logging.getLogger(__name__)
 
 MAX_BODY = 256 * 1024
+MAX_PLANE_BODY = 4 * 1024 * 1024  # a plane's full item list can be big
+
+
+class Raw:
+    """A non-JSON response body (guide images)."""
+
+    def __init__(self, data: bytes, content_type: str) -> None:
+        self.data = data
+        self.content_type = content_type
 
 
 class ApiError(Exception):
@@ -37,7 +47,7 @@ class Lightd:
 
     def __init__(
         self, store: ControllerStore, registry: Registry, library: PatternLibrary, runs: RunManager, loop: Any,
-        scenes: SceneStore | None = None, log_buffer: logs.LogBuffer | None = None,
+        scenes: SceneStore | None = None, log_buffer: logs.LogBuffer | None = None, planes: PlaneStore | None = None,
     ) -> None:
         self.store = store
         self.registry = registry
@@ -46,6 +56,44 @@ class Lightd:
         self.loop = loop
         self.scenes = scenes if scenes is not None else SceneStore(None, library, registry)
         self.logs = log_buffer if log_buffer is not None else logs.buffer
+        self.planes = planes if planes is not None else PlaneStore(None)
+        self.planes.on_change = self._plane_changed
+
+    def channel_lengths(self) -> tuple[dict[str, int], set[str]]:
+        """Live channel lengths by target, and the ids of controllers whose channels aren't known yet (offline)."""
+        lengths: dict[str, int] = {}
+        pending: set[str] = set()
+        for e in self.registry.entries():
+            if e.controller.channels is None:
+                pending.add(e.id)
+                continue
+            for ch in e.controller.channels:
+                if ch.length:  # a channel the board reports without a length can't be drawn on
+                    lengths[str(Target(e.id, ch.index))] = ch.length
+        return lengths, pending
+
+    def resolve_plane(self, plane: dict[str, Any]) -> dict[str, Any]:
+        lengths, pending = self.channel_lengths()
+        channels: dict[str, int | None] = dict(lengths)
+        for item in plane.get("items", []):
+            if item["target"].split("/")[0] in pending:
+                channels[item["target"]] = None  # board offline: can't check, don't call it unknown
+        return resolve(plane, channels)
+
+    def plane_coords(self, plane: dict[str, Any]) -> dict[Target, tuple[list[Any], list[Any]]]:
+        lengths, _ = self.channel_lengths()
+        return {Target.parse(t): c for t, c in channel_coords(plane, lengths).items()}
+
+    def _plane_changed(self, plane_id: str) -> None:
+        """Keep a running test in step with edits to its plane (or end it when the plane is deleted)."""
+        if self.runs.plane_test(plane_id) is None:
+            return
+        try:
+            plane = self.planes.get(plane_id)
+        except PlaneError:
+            self.runs.stop_plane_test(plane_id)
+            return
+        self.runs.update_plane_test(plane_id, coords=self.plane_coords(plane), width=plane["width"], height=plane["height"])
 
     @property
     def browser(self) -> Any:
@@ -70,6 +118,7 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
             "last_frame_ms": round(app.loop.last_frame_ms, 2),
             "controllers": {"total": len(entries), "online": sum(1 for e in entries if e.online)},
             "runs": len(runs),
+            "overlays": len(app.runs.overlays()),
             "output": app.runs.output,
             "errors": [{"run": r.id, **r.error} for r in runs if r.error],
         }
@@ -168,7 +217,8 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
     if head == "runs":
         if len(parts) == 1:
             if method == "GET":
-                return 200, {"runs": [r.to_dict() for r in app.runs.runs()]}
+                return 200, {"runs": [r.to_dict() for r in app.runs.runs()],
+                             "overlays": [o.to_dict() for o in app.runs.overlays()]}
             if method == "POST":
                 run = app.runs.start(body.get("targets"), pattern=body.get("pattern"), source=body.get("source"),
                                      params=body.get("params"))
@@ -211,6 +261,9 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
     if head == "values":
         return _values(app, method, parts[1:], body)
 
+    if head == "planes":
+        return _planes(app, method, parts[1:], body, query)
+
     if head == "stop" and method == "POST":
         return 200, {"status": "ok", "stopped": app.runs.stop_targets(body.get("targets"))}
 
@@ -220,6 +273,184 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
         return 200, {"status": "ok"}
 
     raise ApiError(404, f"No endpoint {method} {path}")
+
+
+def _rev(body: dict[str, Any], query: dict[str, str]) -> Any:
+    rev = body.get("rev", query.get("rev"))
+    if isinstance(rev, str):
+        try:
+            rev = int(rev)
+        except ValueError:
+            raise ApiError(400, "'rev' must be a number")
+    return rev
+
+
+def _plane_view(app: Lightd, plane: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    test = app.runs.plane_test(plane["id"])
+    return {**plane, "test": test.to_dict() if test else None, **extra}
+
+
+def _color(value: Any) -> tuple[int, int, int]:
+    if value is None:
+        return 255, 255, 255
+    if isinstance(value, str) and len(value) == 7 and value[0] == "#":
+        try:
+            return int(value[1:3], 16), int(value[3:5], 16), int(value[5:7], 16)
+        except ValueError:
+            pass
+    raise ApiError(400, "'color' must look like '#ff8000'")
+
+
+def _planes(app: Lightd, method: str, parts: list[str], body: Any, query: dict[str, str]) -> tuple[int, Any]:
+    """Planes: 2D LED maps (see planes.py) and their test/highlight overlays.
+
+    GET/POST /planes, GET/PATCH/DELETE /planes/<id>, PUT/GET/DELETE /planes/<id>/guide,
+    POST/PUT /planes/<id>/items, PATCH/DELETE /planes/<id>/items/<item>, GET /planes/<id>/map,
+    POST/DELETE /planes/<id>/highlight, GET/POST/PATCH/DELETE /planes/<id>/test, POST /planes/<id>/test/heartbeat,
+    GET /planes/<id>/history, POST /planes/<id>/history/<rev>/restore
+    """
+    store = app.planes
+    if not isinstance(body, dict) and not (len(parts) == 2 and parts[1] == "guide"):
+        raise ApiError(400, "Body must be a JSON object")
+    if not parts:
+        if method == "GET":
+            out = []
+            for plane in store.list():
+                resolved = app.resolve_plane(plane)
+                out.append({"id": plane["id"], "name": plane["name"], "width": plane["width"], "height": plane["height"],
+                            "rev": plane["rev"], "updated": plane.get("updated"), "items": len(plane["items"]),
+                            "leds": len(resolved["leds"]), "warnings": len(resolved["warnings"]),
+                            "coverage": resolved["coverage"], "guide": bool(plane.get("guide")),
+                            "testing": app.runs.plane_test(plane["id"]) is not None})
+            return 200, {"planes": out}
+        if method == "POST":
+            return 200, _plane_view(app, store.create(body))
+    pid = parts[0]
+    sub = parts[1] if len(parts) > 1 else None
+
+    if sub is None:
+        if method == "GET":
+            plane = store.get(pid)
+            return 200, _plane_view(app, plane, map=app.resolve_plane(plane) if query.get("map") else None)
+        if method == "PATCH":
+            return 200, _plane_view(app, store.patch(pid, body))
+        if method == "DELETE":
+            store.delete(pid)
+            app.runs.stop_highlight(pid)
+            return 200, {"status": "ok"}
+
+    if sub == "guide" and len(parts) == 2:
+        if method == "PUT":
+            if not isinstance(body, (bytes, bytearray)):
+                raise ApiError(400, "Send the image itself as the body (Content-Type: image/jpeg, image/png or image/webp)")
+            return 200, _plane_view(app, store.put_guide(pid, bytes(body)))
+        if method == "GET":
+            data, ctype = store.get_guide(pid)
+            return 200, Raw(data, ctype)
+        if method == "DELETE":
+            return 200, _plane_view(app, store.delete_guide(pid))
+
+    if sub == "items":
+        if len(parts) == 2:
+            if method == "POST":
+                raw = body["items"] if "items" in body else body
+                plane, added = store.add_items(pid, raw, _rev(body if "items" in body else {}, query))
+                return 200, _plane_view(app, plane, added=added)
+            if method == "PUT":
+                if "items" not in body:
+                    raise ApiError(400, "Expected {'items': [...], 'rev': N}")
+                return 200, _plane_view(app, store.patch(pid, {"items": body["items"], "rev": _rev(body, query)}))
+        if len(parts) == 3:
+            if method == "PATCH":
+                return 200, _plane_view(app, store.patch_item(pid, parts[2], body))
+            if method == "DELETE":
+                return 200, _plane_view(app, store.delete_item(pid, parts[2], _rev(body, query)))
+
+    if sub == "map" and len(parts) == 2 and method == "GET":
+        resolved = app.resolve_plane(store.get(pid))
+        if query.get("format") == "csv":
+            lines = ["target,index,x,y,item"] + [f"{d['target']},{d['index']},{d['x']},{d['y']},{d['item']}"
+                                                  for d in resolved["leds"]]
+            return 200, "\n".join(lines) + "\n"
+        return 200, resolved
+
+    if sub == "highlight" and len(parts) == 2:
+        if method == "DELETE":
+            return 200, {"status": "ok", "stopped": app.runs.stop_highlight(pid)}
+        if method == "POST":
+            plane = store.get(pid)
+            leds: dict[Target, set[int]] = {}
+            if body.get("leds") is not None:
+                try:
+                    for target, index in body["leds"]:
+                        leds.setdefault(Target.parse(target), set()).add(int(index))
+                except (TypeError, ValueError):
+                    raise ApiError(400, "Expected 'leds': [['wled_01/1', 12], ...]")
+            else:
+                wanted = body.get("items")
+                if wanted is not None and not isinstance(wanted, list):
+                    raise ApiError(400, "'items' must be a list of item ids")
+                for d in resolve(plane)["leds"]:
+                    if wanted is None or d["item"] in wanted:
+                        leds.setdefault(Target.parse(d["target"]), set()).add(d["index"])
+            lengths, _ = app.channel_lengths()
+            leds = {t: v for t, v in leds.items() if str(t) in lengths}
+            seconds = body.get("seconds", 3)
+            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0.1 <= seconds <= 30:
+                raise ApiError(400, "'seconds' must be between 0.1 and 30")
+            hl = app.runs.highlight(pid, leds, _color(body.get("color")), float(seconds))
+            return 200, hl.to_dict()
+
+    if sub == "test":
+        if len(parts) == 3 and parts[2] == "heartbeat" and method == "POST":
+            try:
+                return 200, app.runs.heartbeat(pid).to_dict()
+            except KeyError:
+                raise ApiError(404, f"No test running on plane '{pid}'")
+        if len(parts) == 2:
+            if method == "GET":
+                store.get(pid)
+                test = app.runs.plane_test(pid)
+                return 200, {"running": test is not None, "test": test.to_dict() if test else None}
+            if method == "POST":
+                plane = store.get(pid)
+                source = body.get("source")
+                if source is not None and not isinstance(source, str):
+                    raise ApiError(400, "'source' must be Lua code")
+                show = body.get("show_unmapped", False)
+                if not isinstance(show, bool):
+                    raise ApiError(400, "'show_unmapped' must be true or false")
+                try:
+                    test = app.runs.start_plane_test(
+                        pid, app.plane_coords(plane), plane["width"], plane["height"], pattern=body.get("pattern"),
+                        source=source, params=body.get("params"), show_unmapped=show,
+                    )
+                except OverlayConflict as e:
+                    raise ApiError(409, str(e))
+                return 200, test.to_dict()
+            try:
+                if method == "PATCH":
+                    show = body.get("show_unmapped")
+                    if show is not None and not isinstance(show, bool):
+                        raise ApiError(400, "'show_unmapped' must be true or false")
+                    return 200, app.runs.update_plane_test(pid, params=body.get("params"), show_unmapped=show).to_dict()
+                if method == "DELETE":
+                    app.runs.stop_plane_test(pid)
+                    return 200, {"status": "ok", "running": False}
+            except KeyError:
+                raise ApiError(404, f"No test running on plane '{pid}'")
+
+    if sub == "history":
+        if len(parts) == 2 and method == "GET":
+            return 200, {"history": store.history(pid)}
+        if len(parts) == 4 and parts[3] == "restore" and method == "POST":
+            try:
+                rev = int(parts[2])
+            except ValueError:
+                raise ApiError(400, "Expected a revision number")
+            return 200, _plane_view(app, store.restore(pid, rev))
+
+    raise ApiError(404, f"No endpoint {method} /api/planes/{'/'.join(parts)}")
 
 
 def _logs(app: Lightd, query: dict[str, str]) -> Any:
@@ -384,7 +615,9 @@ class _Handler(BaseHTTPRequestHandler):
         log.debug("%s %s", self.address_string(), fmt % args)
 
     def _send(self, status: int, payload: Any) -> None:
-        if isinstance(payload, str):
+        if isinstance(payload, Raw):
+            data, ctype = payload.data, payload.content_type
+        elif isinstance(payload, str):
             data, ctype = payload.encode("utf-8"), "text/plain; charset=utf-8"
         else:
             data, ctype = json.dumps(payload).encode("utf-8"), "application/json"
@@ -396,12 +629,18 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _body(self) -> dict[str, Any]:
+    def _body(self, path: str = "") -> Any:
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
+        planes = path.startswith("/api/planes")
+        raw = planes and path.rstrip("/").endswith("/guide")
+        limit = MAX_GUIDE_BYTES if raw else MAX_PLANE_BODY if planes else MAX_BODY
+        if length > limit:
+            self.close_connection = True  # the unread body would otherwise be parsed as the next request
             raise ApiError(413, "Request body too large")
         if not length:
             return {}
+        if raw:
+            return self.rfile.read(length)
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
         except ValueError:
@@ -412,14 +651,16 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _handle(self, method: str) -> None:
         try:
-            body = self._body() if method in ("POST", "PUT", "PATCH") else {}
             url = urlparse(self.path)
+            body = self._body(url.path) if method in ("POST", "PUT", "PATCH") else {}
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
             status, payload = _route(self.server.app, method, url.path, body, query)
         except ApiError as e:
             status, payload = e.status, {"status": "error", "message": str(e), **e.extra}
         except PatternError as e:
             status, payload = 400, {"status": "error", **e.to_dict()}
+        except PlaneError as e:
+            status, payload = e.status, {"status": "error", "message": str(e), **e.extra}
         except (LibraryError, SceneError, SegmentError) as e:
             status, payload = e.status, {"status": "error", "message": str(e)}
         except (ConfigError, TargetError, WledError, ValueError, TypeError) as e:
