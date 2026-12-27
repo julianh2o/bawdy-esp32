@@ -200,6 +200,10 @@ The Java GUI is not containerized. CI runs the Python tests before deploying, bu
 ## Dashboard
 
 Optional dashboard music controls use `TELEMETER_URL` and `TELEMETER_TOKEN` on the web server. The token stays server-side.
+The same two variables enable the **Visuals** card (Cantrip / NYE countdown / Plex Visuals on the living-room TV, via
+telemeter's `/visuals` routes; setup lives in telemeter's README). Proxy routes: `GET /api/dashboard/visuals`,
+`POST /api/dashboard/visuals/launch {kind, id}`, `POST /api/dashboard/visuals/stop`. If demeter's telemeter predates
+the launcher (its `/visuals` 404s), the card hides itself.
 
 `/` is a phone-first control panel: a brightness slider per area (west, east, office, red room, pool), hold an area
 name for Bright / Dim / Party, and whole-house scene buttons. The pattern editor moved to `/interface`.

@@ -19,6 +19,7 @@ from wled_sequencer import pattern_docs
 from wled_sequencer.assistant import AssistantConfig, AssistantError, build_messages, stream_chat
 from wled_sequencer.dashboard import Dashboard, DashboardError
 from wled_sequencer.music import Music, MusicError
+from wled_sequencer.visuals import KINDS as VISUAL_KINDS, Visuals
 
 # Python's mimetypes doesn't know .webmanifest (and .ico varies with the host's /etc/mime.types): pin the app icon types.
 mimetypes.add_type("application/manifest+json", ".webmanifest")
@@ -183,6 +184,22 @@ class SequencerHandler(BaseHTTPRequestHandler):
             if method == "GET" and parts == []:
                 result = dash.describe()
                 result["music"] = music.enabled
+                result["visuals"] = self.server.visuals.enabled
+            elif parts and parts[0] == "visuals":
+                visuals = self.server.visuals
+                if method == "GET" and parts == ["visuals"]:
+                    result = visuals.public(visuals.state())
+                elif method == "POST" and parts == ["visuals", "launch"]:
+                    body = self._read_json()
+                    kind, ident = body.get("kind"), body.get("id")
+                    if kind not in VISUAL_KINDS or not isinstance(ident, str) or not ident or len(ident) > 64:
+                        raise MusicError(400, "Pick something to play.", "bad_request")
+                    result = visuals.public(visuals.launch(kind, ident))
+                elif method == "POST" and parts == ["visuals", "stop"]:
+                    result = visuals.public(visuals.stop())
+                else:
+                    self._send_error(404, f"Unknown endpoint: {path}")
+                    return True
             elif parts and parts[0] == "music":
                 if method == "GET" and parts == ["music"]:
                     result = music.public(music.state())
@@ -332,12 +349,14 @@ class SequencerServer(ThreadingHTTPServer):
         assistant: AssistantConfig | None = None,
         dashboard: Dashboard | None = None,
         music: Music | None = None,
+        visuals: Visuals | None = None,
     ) -> None:
         self.static_dir = static_dir
         self.engine_url = engine_url
         self.assistant = assistant if assistant is not None else AssistantConfig()
         self.dashboard = dashboard if dashboard is not None else Dashboard(engine_url=engine_url)
         self.music = music if music is not None else Music.from_env()
+        self.visuals = visuals if visuals is not None else Visuals.from_env()
         super().__init__(server_address, SequencerHandler)
 
 
@@ -353,6 +372,7 @@ class SequencerAppServer:
         assistant: AssistantConfig | None = None,
         dashboard: Dashboard | None = None,
         music: Music | None = None,
+        visuals: Visuals | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -360,6 +380,7 @@ class SequencerAppServer:
         self.assistant = assistant if assistant is not None else AssistantConfig()
         self.dashboard = dashboard if dashboard is not None else Dashboard(engine_url=engine_url)
         self.music = music if music is not None else Music.from_env()
+        self.visuals = visuals if visuals is not None else Visuals.from_env()
         self.static_dir = Path(static_dir) if static_dir else Path(__file__).resolve().parent / "static"
 
         self.server: SequencerServer | None = None
@@ -372,7 +393,7 @@ class SequencerAppServer:
     def start(self) -> None:
         if self.is_running:
             return
-        self.server = SequencerServer((self.host, self.port), self.static_dir, self.engine_url, self.assistant, self.dashboard, self.music)
+        self.server = SequencerServer((self.host, self.port), self.static_dir, self.engine_url, self.assistant, self.dashboard, self.music, self.visuals)
         self.port = self.server.server_port
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True, name="WledSequencerServer")
         self._thread.start()
