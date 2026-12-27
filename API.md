@@ -208,10 +208,21 @@ an API call, so an agent can build and fix planes as well.
 - Item `led`: `{kind: "led", target, index, x, y}`.
 - Item `run`: `{kind: "run", target, start, count, points: [[x, y], ...], layout, spacing, offset, reverse}`. That's
   `count` LEDs from index `start` along a polyline (2+ points; corners are fine).
-  - `layout: "spacing"` puts LED k at `offset + k * spacing` cm along the path. The default spacing is 1.667 cm
-    (60/m). LEDs past the end of the path sit on its last point, with an `overflow` warning.
-  - `layout: "fit"` spreads `count` LEDs evenly from the first point to the last.
+  - `layout: "spacing"` (the editor's **Path** mode: the curve decides) puts LED k at `offset + k * spacing` cm along
+    the path. The default spacing is 1.667 cm (60/m). `offset` may be negative. LEDs that don't fit carry on straight
+    past the end of the path (or before its start), with an `overflow` warning.
+  - `layout: "pixel"` (the editor's **Pixel** mode: the LEDs decide) takes `pins`, one entry per point: the LED
+    (0-based position along the run, before `reverse`) that sits on that point, or null for a plain shape point. The
+    first point is always LED 0 and the last LED `count - 1`; inner pins must increase (pins past a shortened run
+    become null). Between two pinned points the LEDs spread evenly along the curve.
+  - `layout: "fit"` spreads `count` LEDs evenly from the first point to the last (a pixel run with only its ends
+    pinned).
   - `reverse: true` puts index `start` at the path's end.
+  - `handles` (optional, one per point): null or `{in: [dx, dy], out: [dx, dy], mode?}` in cm relative to the point;
+    segments with a handle are cubic beziers. `mode` (`smooth`, `symmetric`, `corner`) is how the editor drags them.
+  - `indicators` (optional, editor only): `{every, custom: [{index, color: "#rrggbb", label?}]}`. In indicator mode
+    the editor lights LED 0, N, 2N... red, green, blue in turn plus the custom ones, on the canvas and (as a highlight)
+    on the strip. Patterns never see them.
 - Optional item fields: `label`, `hidden`, `locked`, `source`, `confidence`. The last two are there so camera-mapped
   LEDs can say where they came from.
 - Every change bumps the plane's `rev`. Send `rev` with a write to get a 409 if someone changed the plane meanwhile.
@@ -231,7 +242,7 @@ an API call, so an agent can build and fix planes as well.
 | `PUT /planes/<id>/items {items, rev}` | Replace all items |
 | `PATCH` / `DELETE /planes/<id>/items/<item>` | Change one item (any fields but `kind`) / remove it |
 | `GET /planes/<id>/map[?format=csv]` | Every mapped LED `{target, index, x, y, item}` plus `warnings` and `coverage` |
-| `POST /planes/<id>/highlight {items? \| leds?: [[target, index], ...], color?: "#ffffff", seconds?: 3}` | Light just those LEDs (all mapped LEDs when neither is given), then give the strips back |
+| `POST /planes/<id>/highlight {items? \| leds?: [[target, index] \| [target, index, "#rrggbb"], ...], color?: "#ffffff", seconds?: 3}` | Light just those LEDs (all mapped LEDs when neither is given), each in its own color when given, the rest of their channels dark, then give the strips back. A new highlight replaces the plane's last one |
 | `DELETE /planes/<id>/highlight` | End it early |
 | `POST /planes/<id>/test {source \| pattern, params?, show_unmapped?}` | Play a pattern on the plane (see below) |
 | `GET` / `PATCH {params?, show_unmapped?}` / `DELETE /planes/<id>/test` | Read / change live / stop and give the strips back |
@@ -242,7 +253,7 @@ Warnings in the map:
 - `overlap`: the same LED is mapped twice. The later item wins.
 - `out_of_range`: the index is past the channel's length.
 - `unknown_target`: lightd has no such channel.
-- `overflow`: a spacing run is longer than its path.
+- `overflow`: a spacing run's strip is longer than its path (or starts before it): the extra LEDs carry on straight off the end.
 
 **Plane tests borrow channels; they don't stop runs.** A test (and a highlight) renders on top of the channels its
 plane touches. The runs and scenes underneath keep their ids and params and are simply visible again when the test

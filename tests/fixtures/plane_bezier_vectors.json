@@ -1,5 +1,5 @@
 {
- "about": "Shared bezier run vectors: tests/test_planes.py (planes.py) and tests/js/plane-geom.test.mjs (plane-geom.js) both expand these items and compare with 'expected' (index, x, y rounded to 3 decimals), so the two flatteners can't drift. Regenerate 'expected' only on purpose: python scripts/plane_bezier_vectors.py",
+ "about": "Shared run vectors (curves, pixel pins, overflow): tests/test_planes.py (planes.py) and tests/js/plane-geom.test.mjs (plane-geom.js) both expand these items and compare with 'expected' (index, x, y rounded to 3 decimals), so the two flatteners can't drift. Regenerate 'expected' only on purpose: python scripts/plane_bezier_vectors.py",
  "cases": [
   {
    "name": "s-curve fit",
@@ -385,33 +385,33 @@
      ],
      [
       24,
-      50,
-      100
+      45.005,
+      100.672
      ],
      [
       25,
-      50,
-      100
+      35.095,
+      102.005
      ],
      [
       26,
-      50,
-      100
+      25.184,
+      103.338
      ],
      [
       27,
-      50,
-      100
+      15.273,
+      104.671
      ],
      [
       28,
-      50,
-      100
+      5.362,
+      106.004
      ],
      [
       29,
-      50,
-      100
+      -4.549,
+      107.336
      ]
     ],
     "overflow": true,
@@ -536,6 +536,331 @@
     ],
     "overflow": false,
     "path_points": 26
+   }
+  },
+  {
+   "name": "pixel pins on curves",
+   "item": {
+    "kind": "run",
+    "target": "a/1",
+    "start": 3,
+    "count": 16,
+    "layout": "pixel",
+    "spacing": 1,
+    "offset": 0,
+    "reverse": false,
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      40,
+      30
+     ],
+     [
+      90,
+      0
+     ],
+     [
+      120,
+      40
+     ]
+    ],
+    "handles": [
+     {
+      "in": null,
+      "out": [
+       10,
+       25
+      ]
+     },
+     {
+      "in": [
+       -15,
+       0
+      ],
+      "out": [
+       15,
+       0
+      ]
+     },
+     null,
+     {
+      "in": [
+       0,
+       -20
+      ],
+      "out": null
+     }
+    ],
+    "pins": [
+     0,
+     4,
+     null,
+     15
+    ]
+   },
+   "expected": {
+    "leds": [
+     [
+      3,
+      0,
+      0
+     ],
+     [
+      4,
+      6.157,
+      11.904
+     ],
+     [
+      5,
+      15.06,
+      21.844
+     ],
+     [
+      6,
+      26.752,
+      28.148
+     ],
+     [
+      7,
+      40.0,
+      30.0
+     ],
+     [
+      8,
+      49.633,
+      27.337
+     ],
+     [
+      9,
+      58.584,
+      22.797
+     ],
+     [
+      10,
+      67.086,
+      17.445
+     ],
+     [
+      11,
+      75.273,
+      11.618
+     ],
+     [
+      12,
+      83.247,
+      5.503
+     ],
+     [
+      13,
+      91.097,
+      0.764
+     ],
+     [
+      14,
+      98.994,
+      6.974
+     ],
+     [
+      15,
+      106.27,
+      13.896
+     ],
+     [
+      16,
+      112.681,
+      21.612
+     ],
+     [
+      17,
+      117.657,
+      30.297
+     ],
+     [
+      18,
+      120.0,
+      40.0
+     ]
+    ],
+    "overflow": false,
+    "path_points": 24
+   }
+  },
+  {
+   "name": "pixel reversed, pin near the end",
+   "item": {
+    "kind": "run",
+    "target": "a/1",
+    "start": 0,
+    "count": 10,
+    "layout": "pixel",
+    "spacing": 1,
+    "offset": 0,
+    "reverse": true,
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      50,
+      0
+     ],
+     [
+      60,
+      10
+     ]
+    ],
+    "pins": [
+     0,
+     8,
+     9
+    ]
+   },
+   "expected": {
+    "leds": [
+     [
+      9,
+      0,
+      0
+     ],
+     [
+      8,
+      6.25,
+      0.0
+     ],
+     [
+      7,
+      12.5,
+      0.0
+     ],
+     [
+      6,
+      18.75,
+      0.0
+     ],
+     [
+      5,
+      25.0,
+      0.0
+     ],
+     [
+      4,
+      31.25,
+      0.0
+     ],
+     [
+      3,
+      37.5,
+      0.0
+     ],
+     [
+      2,
+      43.75,
+      0.0
+     ],
+     [
+      1,
+      50.0,
+      0.0
+     ],
+     [
+      0,
+      60.0,
+      10.0
+     ]
+    ],
+    "overflow": false,
+    "path_points": 3
+   }
+  },
+  {
+   "name": "spacing short on both ends",
+   "item": {
+    "kind": "run",
+    "target": "a/1",
+    "start": 0,
+    "count": 8,
+    "layout": "spacing",
+    "spacing": 5,
+    "offset": -7,
+    "reverse": false,
+    "points": [
+     [
+      0,
+      0
+     ],
+     [
+      10,
+      10
+     ],
+     [
+      20,
+      0
+     ]
+    ],
+    "handles": [
+     null,
+     {
+      "in": [
+       -5,
+       0
+      ],
+      "out": [
+       5,
+       0
+      ]
+     },
+     null
+    ]
+   },
+   "expected": {
+    "leds": [
+     [
+      0,
+      -3.319,
+      -6.163
+     ],
+     [
+      1,
+      -0.948,
+      -1.761
+     ],
+     [
+      2,
+      1.51,
+      2.591
+     ],
+     [
+      3,
+      4.466,
+      6.613
+     ],
+     [
+      4,
+      8.471,
+      9.463
+     ],
+     [
+      5,
+      13.139,
+      8.797
+     ],
+     [
+      6,
+      16.622,
+      5.235
+     ],
+     [
+      7,
+      19.409,
+      1.091
+     ]
+    ],
+    "overflow": true,
+    "path_points": 11
    }
   }
  ]

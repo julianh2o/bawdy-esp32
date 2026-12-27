@@ -3,11 +3,21 @@
 A plane has a size in cm and a list of items, each mapping LEDs of one channel to positions on the plane:
 
 - ``led``: one LED, ``{target, index, x, y}``
-- ``run``: ``count`` LEDs from ``start`` laid along a polyline ``points`` (2+ ``[x, y]``), either ``spacing`` cm apart
-  from ``offset`` cm along the path (layout ``spacing``) or spread evenly from the first point to the last (``fit``).
+- ``run``: ``count`` LEDs from ``start`` laid along a polyline ``points`` (2+ ``[x, y]``). Three layouts:
+
+  - ``spacing`` ("Path" in the editor): the curve decides. LEDs sit ``spacing`` cm apart from ``offset`` cm along the
+    path (offset may be negative). LEDs that don't fit continue straight on past the end of the path (and before its
+    start for a negative offset), flagged as ``overflow``.
+  - ``pixel`` ("Pixel" in the editor): the LEDs decide. ``pins`` has one entry per point, the LED (0-based position
+    along the run, before ``reverse``) that sits on that point, or null for a plain shape point. The first point is
+    always LED 0 and the last LED ``count - 1``; between two pinned points the LEDs spread evenly along the curve.
+  - ``fit``: spread evenly from the first point to the last (the same as ``pixel`` with only the ends pinned).
+
   ``reverse`` puts LED ``start`` at the end of the path. Optional ``handles`` (one per point: null or
-  ``{in: [dx, dy], out: [dx, dy]}``, cm relative to the point) turn segments into cubic beziers; the path is the
-  flattened curve (see ``flatten``), so both layouts work the same on curves.
+  ``{in: [dx, dy], out: [dx, dy], mode?}``, cm relative to the point; mode ``smooth|symmetric|corner`` is how the
+  editor drags them) turn segments into cubic beziers; the path is the flattened curve (see ``flatten``), so every
+  layout works the same on curves. Optional ``indicators`` (``{every, custom: [{index, color, label?}]}``) are
+  editor-only calibration markers; patterns never see them.
 
 Coordinates are cm with the origin at the top left and y down. ``index`` is the LED index a pattern sees as ``n``.
 Everything lives in one JSON file; each change bumps the plane's ``rev`` and saves a copy in the history directory.
@@ -39,6 +49,10 @@ MAX_ITEMS = 5000
 MAX_POINTS = 500
 MAX_RUN_COUNT = 10000
 DEFAULT_SPACING = 100 / 60  # cm between LEDs on a 60/m strip
+HANDLE_MODES = ("smooth", "symmetric", "corner")
+LAYOUTS = ("spacing", "pixel", "fit")
+MAX_INDICATORS = 200
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 GUIDE_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 
 
@@ -95,9 +109,79 @@ def _handles(raw: Any, count: int) -> list[dict[str, Any] | None] | None:
             continue
         if not isinstance(h, dict):
             raise PlaneError("Each handle must be null or {in: [dx, dy], out: [dx, dy]}")
-        clean = {side: (None if h.get(side) is None else _point(h.get(side), f"handles.{side}")) for side in ("in", "out")}
-        out.append(clean if any(v is not None and (v[0] or v[1]) for v in clean.values()) else None)
+        clean: dict[str, Any] = {side: (None if h.get(side) is None else _point(h.get(side), f"handles.{side}"))
+                                 for side in ("in", "out")}
+        if not any(v is not None and (v[0] or v[1]) for v in clean.values()):
+            out.append(None)
+            continue
+        mode = h.get("mode")
+        if mode is not None:
+            if mode not in HANDLE_MODES:
+                raise PlaneError("'handles.mode' must be 'smooth', 'symmetric' or 'corner'")
+            clean["mode"] = mode
+        out.append(clean)
     return out if any(out) else None
+
+
+def _pins(raw: Any, points: int, count: int) -> list[int | None]:
+    """A pixel run's pins: one per point, the LED (0-based along the run) on that point or null. The ends are always
+    LED 0 and LED count - 1; pins outside the run are dropped (the run got shorter), the rest must increase."""
+    if raw is None:
+        raw = [None] * points
+    if not isinstance(raw, list) or len(raw) != points:
+        raise PlaneError("'pins' must be a list with one entry (null or an LED number) per point")
+    pins: list[int | None] = []
+    last = 0
+    for i, v in enumerate(raw):
+        if i == 0:
+            pins.append(0)
+            continue
+        if i == points - 1:
+            pins.append(count - 1)
+            continue
+        if v is None:
+            pins.append(None)
+            continue
+        k = _int(v, "pins", 0, 100000)
+        if k <= 0 or k >= count - 1:
+            pins.append(None)  # off the run (it got shorter): a plain shape point now
+            continue
+        if k <= last:
+            raise PlaneError("'pins' must increase along the run")
+        pins.append(k)
+        last = k
+    return pins
+
+
+def _indicators(raw: Any) -> dict[str, Any] | None:
+    """Editor-only calibration markers on a run: ``every`` N LEDs (0 = off) and ``custom`` LEDs with a color."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise PlaneError("'indicators' must be {every, custom}")
+    out: dict[str, Any] = {}
+    if raw.get("every") is not None:  # 0 = no every-Nth markers (kept, so "off" stays off)
+        out["every"] = _int(raw["every"], "indicators.every", 0, 10000)
+    custom = raw.get("custom") or []
+    if not isinstance(custom, list) or len(custom) > MAX_INDICATORS:
+        raise PlaneError(f"'indicators.custom' must be a list of up to {MAX_INDICATORS} markers")
+    clean = []
+    for c in custom:
+        if not isinstance(c, dict):
+            raise PlaneError("Each custom indicator must be {index, color, label?}")
+        entry: dict[str, Any] = {"index": _int(c.get("index"), "indicators.index", 0, 100000)}
+        color = c.get("color", "#ffffff")
+        if not isinstance(color, str) or not HEX_COLOR_RE.match(color):
+            raise PlaneError("'indicators.color' must look like '#ff8000'")
+        entry["color"] = color.lower()
+        if c.get("label"):
+            if not isinstance(c["label"], str):
+                raise PlaneError("'indicators.label' must be text")
+            entry["label"] = c["label"][:60]
+        clean.append(entry)
+    if clean:
+        out["custom"] = clean
+    return out or None
 
 
 def validate_item(raw: Any) -> dict[str, Any]:
@@ -120,11 +204,16 @@ def validate_item(raw: Any) -> dict[str, Any]:
         if handles is not None:
             out["handles"] = handles
         layout = raw.get("layout", "spacing")
-        if layout not in ("spacing", "fit"):
-            raise PlaneError("'layout' must be 'spacing' or 'fit'")
+        if layout not in LAYOUTS:
+            raise PlaneError("'layout' must be 'spacing', 'pixel' or 'fit'")
         out["layout"] = layout
         out["spacing"] = round(_num(raw.get("spacing", DEFAULT_SPACING), "spacing", 0.01, 1000), 4)
-        out["offset"] = round(_num(raw.get("offset", 0), "offset", 0, 100000), 3)
+        out["offset"] = round(_num(raw.get("offset", 0), "offset", -100000, 100000), 3)
+        if layout == "pixel":
+            out["pins"] = _pins(raw.get("pins"), len(points), out["count"])
+        indicators = _indicators(raw.get("indicators"))
+        if indicators:
+            out["indicators"] = indicators
         reverse = raw.get("reverse", False)
         if not isinstance(reverse, bool):
             raise PlaneError("'reverse' must be true or false")
@@ -203,6 +292,25 @@ def path_length(points: list[list[float]]) -> float:
     return sum(math.dist(a, b) for a, b in zip(points, points[1:]))
 
 
+def point_at_ext(points: list[list[float]], dist: float) -> tuple[float, float]:
+    """The point ``dist`` cm along a polyline; past either end it carries on straight along the end segment."""
+    if len(points) >= 2:
+        if dist < 0:
+            a, b = points[0], points[1]
+            seg = math.dist(a, b)
+            if seg > 0:
+                return a[0] + (b[0] - a[0]) * dist / seg, a[1] + (b[1] - a[1]) * dist / seg
+        else:
+            total = path_length(points)
+            if dist > total:
+                a, b = points[-2], points[-1]
+                seg = math.dist(a, b)
+                if seg > 0:
+                    extra = dist - total
+                    return b[0] + (b[0] - a[0]) * extra / seg, b[1] + (b[1] - a[1]) * extra / seg
+    return point_at(points, dist)
+
+
 def point_at(points: list[list[float]], dist: float) -> tuple[float, float]:
     """The point ``dist`` cm along a polyline (clamped to its ends)."""
     if dist <= 0:
@@ -233,6 +341,21 @@ def _cubic_at(c: tuple[Any, Any, Any, Any], t: float) -> list[float]:
     return [k0 * a[0] + k1 * c1[0] + k2 * c2[0] + k3 * b[0], k0 * a[1] + k1 * c1[1] + k2 * c2[1] + k3 * b[1]]
 
 
+def _segment_path(points: list[list[float]], handles: list[Any] | None, i: int) -> list[list[float]]:
+    """Segment i (points[i] -> points[i+1]) as a polyline, both ends included."""
+    a, b = points[i], points[i + 1]
+    ho, hi = _handle(handles, i, "out"), _handle(handles, i + 1, "in")
+    if ho is None and hi is None:
+        return [[a[0], a[1]], [b[0], b[1]]]
+    ho, hi = ho or [0, 0], hi or [0, 0]
+    c = (a, [a[0] + ho[0], a[1] + ho[1]], [b[0] + hi[0], b[1] + hi[1]], b)
+    x1, y1 = a[0] - 2 * c[1][0] + c[2][0], a[1] - 2 * c[1][1] + c[2][1]
+    x2, y2 = c[1][0] - 2 * c[2][0] + b[0], c[1][1] - 2 * c[2][1] + b[1]
+    m = max(math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2))
+    n = max(1, min(MAX_CURVE_STEPS, math.ceil(math.sqrt(0.75 * m / FLATTEN_TOLERANCE))))
+    return [[a[0], a[1]]] + [[b[0], b[1]] if k == n else _cubic_at(c, k / n) for k in range(1, n + 1)]
+
+
 def flatten(points: list[list[float]], handles: list[Any] | None = None) -> list[list[float]]:
     """The polyline a run's LEDs follow: segment i -> i+1 is a cubic from point i's ``out`` handle to point i+1's
     ``in`` handle (straight when both are missing), cut into enough straight steps (Wang's formula) to stay within
@@ -241,20 +364,24 @@ def flatten(points: list[list[float]], handles: list[Any] | None = None) -> list
         return [[p[0], p[1]] for p in points]
     out = [[points[0][0], points[0][1]]]
     for i in range(len(points) - 1):
-        a, b = points[i], points[i + 1]
-        ho, hi = _handle(handles, i, "out"), _handle(handles, i + 1, "in")
-        if ho is None and hi is None:
-            out.append([b[0], b[1]])
-            continue
-        ho, hi = ho or [0, 0], hi or [0, 0]
-        c = (a, [a[0] + ho[0], a[1] + ho[1]], [b[0] + hi[0], b[1] + hi[1]], b)
-        x1, y1 = a[0] - 2 * c[1][0] + c[2][0], a[1] - 2 * c[1][1] + c[2][1]
-        x2, y2 = c[1][0] - 2 * c[2][0] + b[0], c[1][1] - 2 * c[2][1] + b[1]
-        m = max(math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2))
-        n = max(1, min(MAX_CURVE_STEPS, math.ceil(math.sqrt(0.75 * m / FLATTEN_TOLERANCE))))
-        for k in range(1, n + 1):
-            out.append([b[0], b[1]] if k == n else _cubic_at(c, k / n))
+        out.extend(_segment_path(points, handles, i)[1:])
     return out
+
+
+def knot_distances(points: list[list[float]], handles: list[Any] | None = None) -> list[float]:
+    """How far along the (flattened) path each point sits, in cm."""
+    out = [0.0]
+    for i in range(len(points) - 1):
+        out.append(out[-1] + path_length(_segment_path(points, handles, i)))
+    return out
+
+
+def _pixel_distance(pinned: list[tuple[int, float]], k: int) -> float:
+    """Where LED k sits along the path of a pixel run, from its pinned (LED, distance) pairs (sorted, ends included)."""
+    for (ka, da), (kb, db) in zip(pinned, pinned[1:]):
+        if k <= kb:
+            return da if kb == ka else da + (db - da) * (k - ka) / (kb - ka)
+    return pinned[-1][1]
 
 
 def expand_item(item: dict[str, Any]) -> tuple[list[tuple[int, float, float]], bool]:
@@ -265,13 +392,26 @@ def expand_item(item: dict[str, Any]) -> tuple[list[tuple[int, float, float]], b
     length = path_length(points)
     out = []
     overflow = False
+    pinned: list[tuple[int, float]] = []
+    if item["layout"] == "pixel":
+        knots = knot_distances(item["points"], item.get("handles"))
+        pins = item.get("pins") or [None] * len(knots)
+        inner = [(k, knots[j]) for j, k in enumerate(pins)
+                 if k is not None and 0 < k < count - 1 and 0 < j < len(knots) - 1]
+        pinned = [(0, 0.0), *inner, (max(0, count - 1), length)]
     for k in range(count):
         if item["layout"] == "fit":
             dist = length * k / (count - 1) if count > 1 else 0.0
+        elif item["layout"] == "pixel":
+            dist = _pixel_distance(pinned, k)
         else:
             dist = item["offset"] + k * item["spacing"]
-            if dist > length + 1e-6:
+            if dist > length + 1e-6 or dist < -1e-6:
                 overflow = True
+            x, y = point_at_ext(points, dist)
+            index = item["start"] + (count - 1 - k if item["reverse"] else k)
+            out.append((index, round(x, 3), round(y, 3)))
+            continue
         x, y = point_at(points, dist)
         index = item["start"] + (count - 1 - k if item["reverse"] else k)
         out.append((index, round(x, 3), round(y, 3)))
@@ -295,7 +435,7 @@ def resolve(plane: dict[str, Any], channels: dict[str, int | None] | None = None
         if overflow:
             warnings.append({"type": "overflow", "item": item["id"],
                              "message": f"{item['count']} LEDs at {item['spacing']} cm don't fit on the path: "
-                                        "the extra ones sit on its last point"})
+                                        "the extra ones carry on straight past its end"})
         target = item["target"]
         length = channels.get(target, -1) if channels is not None else None
         if channels is not None and length == -1:
