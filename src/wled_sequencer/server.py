@@ -1,6 +1,7 @@
 """Web UI server: the dashboard (/), pattern editor (/interface), setup page (/config), log (/logs) and magic wand
-(/wand) as static files, plus /engine/* proxied to lightd, the dashboard API (/api/dashboard, see dashboard.py) and
-the pattern assistant (/api/assistant, see assistant.py)."""
+(/wand) as static files, plus /engine/* proxied to lightd, the dashboard API (/api/dashboard, see dashboard.py),
+the pattern assistant (/api/assistant, see assistant.py) and the Lua pattern guide as markdown (/docs, see
+pattern_docs.py)."""
 
 from __future__ import annotations
 import json
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from wled_sequencer import pattern_docs
 from wled_sequencer.assistant import AssistantConfig, AssistantError, build_messages, stream_chat
 from wled_sequencer.dashboard import Dashboard, DashboardError
 from wled_sequencer.music import Music, MusicError
@@ -99,14 +101,36 @@ class SequencerHandler(BaseHTTPRequestHandler):
             return
         path = unquote(urlparse(self.path).path.rstrip("/"))
         if path == "/api/assistant":
-            self._send_json(200, self.server.assistant.describe())
+            info = self.server.assistant.describe()
+            status = self.server.assistant.status()
+            info["active"] = status["active"]
+            self._send_json(200, info)
+            return
+        if path == "/api/assistant/status":
+            self._send_json(200, self.server.assistant.status())
             return
         if path == "/clock":
             self._send_clock()
             return
+        if path in ("/docs", "/docs.md"):
+            self._send_docs()
+            return
         if self._dashboard_route("GET"):
             return
         self._serve_static(path)
+
+    def _send_docs(self) -> None:
+        """The Lua pattern-writing guide as markdown, for AI agents (see pattern_docs.py)."""
+        base = pattern_docs.base_url(self.headers.get("X-Forwarded-Host") or self.headers.get("Host"),
+                                     self.headers.get("X-Forwarded-Proto"))
+        payload = pattern_docs.render(base).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/markdown; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-cache")
+        self._send_cors()
+        self.end_headers()
+        self.wfile.write(payload)
 
     def _send_clock(self) -> None:
         """Current Unix time in seconds, 2 decimals, as plain text (e.g. "1760000000.12"), for syncing clients.
@@ -201,7 +225,7 @@ class SequencerHandler(BaseHTTPRequestHandler):
         """
         config = self.server.assistant
         if not config.enabled:
-            self._send_error(503, "The assistant isn't configured: set ASSISTANT_BASE_URL and ASSISTANT_MODEL on the web server.")
+            self._send_error(503, "The assistant isn't configured: set ASSISTANT_BASE_URL/ASSISTANT_MODEL or STRATA_BASE_URL/STRATA_MODEL on the web server.")
             return
         length = int(self.headers.get("Content-Length", 0))
         if length > MAX_BODY:
@@ -228,7 +252,7 @@ class SequencerHandler(BaseHTTPRequestHandler):
 
         chunks = stream_chat(config, messages)
         try:
-            send({"type": "status", "text": f"Waiting for {config.model}…"})
+            send({"type": "status", "text": "Waiting for response…"})
             for chunk in chunks:
                 send(chunk)
             send({"type": "done"})

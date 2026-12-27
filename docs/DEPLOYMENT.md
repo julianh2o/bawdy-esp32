@@ -137,7 +137,13 @@ container gets a model. Any OpenAI-compatible chat API works: set the variables 
 ```sh
 # Local Ollama (e.g. kvasir): no key
 ASSISTANT_BASE_URL=http://10.10.0.40:11434/v1
-ASSISTANT_MODEL=qwen-lights
+ASSISTANT_MODEL=qwen-abliterated-48k
+ASSISTANT_DISPLAY_NAME=Qwen Abliterated 48k
+# Optional higher-priority provider. Strata is preferred while healthy; local Ollama is fallback.
+STRATA_BASE_URL=http://10.10.0.40:8080/v1
+STRATA_API_KEY=your-key
+# STRATA_MODEL defaults to qwen3.8-flash-next, which matches whichever quant Strata has loaded
+STRATA_DISPLAY_NAME=Qwen3.8 Flash Next (Strata)
 # DeepSeek's API
 ASSISTANT_BASE_URL=https://api.deepseek.com
 ASSISTANT_MODEL=deepseek-flash
@@ -148,12 +154,19 @@ The browser only talks to the web server (`/api/assistant/chat`), which holds th
 block in a reply is test-rendered in the browser with lightd's own Lua runtime. If it fails, the error is sent back to
 the model for a fix, up to twice. Nothing reaches the LEDs until you press Run.
 
+**Health and failover.** Each provider is probed with `GET {base_url}/models` (3 s timeout, cached 15 s). It counts as
+down when it doesn't answer, rejects the key, doesn't list the model, or lists it as not loaded. A server that lists
+exactly one model (Strata) gets that model even if `STRATA_MODEL` names an older quant, since Strata rejects ids of
+quants it hasn't loaded. Each request goes to the first healthy provider; if it turns out unreachable mid-request the
+next one is tried. The editor polls `GET /api/assistant/status` every 15 s: green dot = Strata, amber = running on
+the fallback (the label says which one is down), red = nothing reachable (hover for the reasons).
+
 Model choice: the model needs to be good at writing code and to fit **entirely** in the GPU's memory. When part of
 it spills into system RAM, replies slow down. On kvasir's 24 GB card, Qwen3.8 27B (`qwen3-8-64k`) passed every test
 prompt. Small models (around 8B) write code that doesn't run.
 
 **Turn its thinking down.** Qwen3.8 thinks at its maximum level by default, which made replies take 20-180 s.
-`ASSISTANT_REASONING_EFFORT` sets `reasoning_effort` on each request; Ollama honours it, and `think: false` is
+`ASSISTANT_REASONING_EFFORT` and `STRATA_REASONING_EFFORT` set `reasoning_effort` on each request; Ollama honours it, and `think: false` is
 ignored. Measured on the 5 test prompts, every result correct:
 
 | Effort | Reply time | Notes |
@@ -167,17 +180,18 @@ The OpenAI-compatible endpoint can't set the context length, so Ollama loads the
 copy with a 16k context, which is plenty for the assistant's ~4k-token requests, fits entirely on the GPU:
 
 ```sh
-curl http://10.10.0.40:11434/api/create -d '{"model": "qwen-lights", "from": "qwen3-8-64k:latest", "parameters": {"num_ctx": 16384}}'
-# then ASSISTANT_MODEL=qwen-lights (already created on kvasir)
+curl http://10.10.0.40:11434/api/create -d '{"model": "qwen-abliterated-48k", "from": "qwen3-8-64k:latest", "parameters": {"num_ctx": 16384}}'
+# then ASSISTANT_MODEL=qwen-abliterated-48k
 ```
 
 ## Environment reference
 
 Compose (`.env`): `REGISTRY_USER`, `IMAGE_TAG`, `WEB_PORT`, `DAEMON_PORT`, `DAEMON_API_HOST`, `LIGHTD_FPS`, `LIGHTD_DRY_RUN`, `SIM_WEB_PORT`,
-`ASSISTANT_BASE_URL`, `ASSISTANT_MODEL`, `ASSISTANT_API_KEY`, `ASSISTANT_REASONING_EFFORT`.
+`ASSISTANT_BASE_URL`, `ASSISTANT_MODEL`, `ASSISTANT_API_KEY`, `ASSISTANT_DISPLAY_NAME`, `ASSISTANT_REASONING_EFFORT`,
+`STRATA_BASE_URL`, `STRATA_MODEL`, `STRATA_API_KEY`, `STRATA_DISPLAY_NAME`, `STRATA_REASONING_EFFORT`.
 
 lightd: `LIGHTD_HOST`, `LIGHTD_PORT`, `LIGHTD_FPS`, `LIGHTD_DRY_RUN`, `CONTROLLERS_FILE`, `USER_PATTERNS_DIR`, `LIGHTD_STATE`, `BUILTIN_PATTERNS_DIR`, `DISCOVERY` (`false` turns mDNS off). Web: `SEQUENCER_HOST`, `SEQUENCER_PORT`, `SEQUENCES_DIR`, `ENGINE_URL`, `ASSISTANT_BASE_URL`, `ASSISTANT_MODEL`,
-`ASSISTANT_API_KEY`, `ASSISTANT_TEMPERATURE` (default 0.3), `ASSISTANT_TIMEOUT` (seconds per reply, default 600), `ASSISTANT_REASONING_EFFORT` (`none`/`low`/`medium`/`high`).
+`ASSISTANT_API_KEY`, `ASSISTANT_DISPLAY_NAME`, `ASSISTANT_TEMPERATURE` (default 0.3), `ASSISTANT_TIMEOUT` (seconds per reply, default 600), `ASSISTANT_REASONING_EFFORT` (`none`/`low`/`medium`/`high`), `STRATA_BASE_URL`, `STRATA_MODEL`, `STRATA_API_KEY`, `STRATA_DISPLAY_NAME`, `STRATA_REASONING_EFFORT`.
 
 ## Not covered
 

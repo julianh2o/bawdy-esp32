@@ -3,6 +3,9 @@
 `lightd` runs Lua patterns on WLED boards. You control it over a JSON REST API at
 **`https://lights.julianverse.net/engine/api`**. The web UI is at `https://lights.julianverse.net` (pattern editor; setup at `/config`).
 
+Writing patterns? `GET https://lights.julianverse.net/docs` returns the full Lua pattern guide as markdown (runtime
+contract, helpers, params, sandbox rules, common mistakes, examples, and the check → preview → save workflow).
+
 ## Concepts
 
 - **Target**: `controller/channel`, 1-based, e.g. `wled_01/2`. A channel is a WLED segment. A Govee light's RGB and
