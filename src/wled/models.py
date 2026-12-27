@@ -301,7 +301,7 @@ def normalize_mac(mac: str | None) -> str:
 def channel_warnings(channels: list[Channel], outputs: list[Channel]) -> list[list[str]]:
     """Per channel, how its segment disagrees with the LED output it starts in: LEDs of the output no segment
     lights (e.g. the output was lengthened in WLED but its segment wasn't), or a segment running past the output's
-    end. Each warning says how to fix it on the board. Only segment channels are checked."""
+    end. A segment may run on through outputs that continue it back to back (one strand split over several pins). Each warning says how to fix it on the board. Only segment channels are checked."""
     warnings: list[list[str]] = [[] for _ in channels]
     if not outputs or not any(ch.segment is not None for ch in channels):
         return warnings
@@ -313,17 +313,29 @@ def channel_warnings(channels: list[Channel], outputs: list[Channel]) -> list[li
     def where(o: Channel) -> str:
         return f"the output on GPIO {','.join(map(str, o.pins))}" if o.pins else f"output {o.index + 1}"
 
+    def chain(o: Channel) -> list[Channel]:
+        """``o`` plus the outputs that continue it back to back (next one starts where the last ends). WLED maps
+        one segment across them seamlessly, so one long strand wired to several pins is a single segment."""
+        run = [o]
+        while nxt := next((x for x in outputs if x.start == run[-1].start + run[-1].length and x.length), None):
+            run.append(nxt)
+        return run
+
     for o in outputs:
         end = o.start + o.length
+        run = chain(o)
+        run_end = run[-1].start + run[-1].length
         for ch in channels:
-            # each segment (a linked channel has two) against the output it starts in
+            # each segment (a linked channel has two) against the output(s) it starts in
             for seg, leds in ((ch.segment, ch.led_map), (ch.white_segment, ch.white)):
-                if seg is None or leds is None or not o.start <= leds.start < end or leds.end <= end:
+                if seg is None or leds is None or not o.start <= leds.start < end or leds.end <= run_end:
                     continue
+                span = where(o) if len(run) == 1 else \
+                    f"the outputs on GPIO {', '.join(','.join(map(str, x.pins)) or '?' for x in run)}"
                 warnings[ch.index].append(
-                    f"Segment {seg} runs to LED {leds.end - 1}, past the end of {where(o)} ({o.start}–{end - 1}, "
-                    f"{o.length} LEDs). Fix: in WLED, open Segments and set segment {seg}'s Stop to {end}, or "
-                    f"lengthen the output in Config → LED Preferences. Then press Refresh.")
+                    f"Segment {seg} runs to LED {leds.end - 1}, past the end of {span} ({o.start}–{run_end - 1}, "
+                    f"{run_end - o.start} LEDs). Fix: in WLED, open Segments and set segment {seg}'s Stop to "
+                    f"{run_end}, or lengthen the output in Config → LED Preferences. Then press Refresh.")
         mine = [ch for ch in channels if ch.segment is not None and o.start <= ch.start < end]
         if not mine:
             continue
