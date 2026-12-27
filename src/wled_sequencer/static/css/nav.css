@@ -1,0 +1,72 @@
+/**
+ * The page pills shared by every page's top bar: Controls (/), Lights (/interface), Planes (/planes), Wand (/wand).
+ * The current page's pill has aria-current="page". Works on both bar styles: the light .topbar (config.css) and the
+ * lilac gradient .top (dashboard.css). On narrow phones the row scrolls sideways instead of wrapping.
+ */
+
+.pagenav {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 4px;
+  align-items: center;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  /* light bar defaults (config.css tokens) */
+  --nav-fg: var(--muted);
+  --nav-bg: transparent;
+  --nav-bg-hover: var(--surface-2, rgba(127, 127, 127, 0.12));
+  --nav-on-bg: var(--accent, #2f6fde);
+  --nav-on-fg: var(--accent-text, #fff);
+}
+.pagenav::-webkit-scrollbar { display: none; }
+
+.pagenav .pg {
+  flex: none;
+  padding: 5px 13px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+  color: var(--nav-fg);
+  background: var(--nav-bg);
+  transition: background-color 0.12s, color 0.12s;
+}
+.pagenav .pg:hover { background: var(--nav-bg-hover); color: var(--nav-fg); }
+.pagenav .pg[aria-current="page"] { background: var(--nav-on-bg); color: var(--nav-on-fg); }
+.pagenav .pg:focus-visible { outline: 2px solid var(--nav-on-bg); outline-offset: 1px; }
+
+/* the lilac gradient bar on Controls and Wand */
+.top .pagenav {
+  --nav-fg: #fff;
+  --nav-bg: rgba(255, 255, 255, 0.14);
+  --nav-bg-hover: rgba(255, 255, 255, 0.24);
+  --nav-on-bg: #fff;
+  --nav-on-fg: #3b2a5c;
+}
+.top .pagenav { padding: 6px 0; }
+.top { gap: 10px; justify-content: flex-start; }
+.top .petal { flex: none; }
+
+/* the light bar on Lights and Planes: pills left, page controls right, one row */
+.topbar.with-pills { flex-wrap: nowrap; }
+.topbar.with-pills .topbar-actions { flex: none; }
+
+/* page titles stay for screen readers; the current pill shows the page visually */
+.vh {
+  position: absolute !important;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap; border: 0;
+}
+
+@media (max-width: 600px) {
+  .pagenav { gap: 2px; }
+  .pagenav .pg { padding: 5px 9px; }
+  .topbar.with-pills { padding-left: 10px; padding-right: 10px; gap: 8px; }
+}

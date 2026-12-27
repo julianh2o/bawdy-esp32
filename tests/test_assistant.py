@@ -68,6 +68,32 @@ class TestBuildMessages(unittest.TestCase):
         self.assertIn("return 1, 1, 1", msgs[3]["content"])
         self.assertNotIn("return 1, 1, 1", msgs[1]["content"])  # only the latest turn carries the code
 
+    def test_system_prompt_covers_plane_patterns(self):
+        """The planes page's AI prompt edits plane(x, y, t, p, n) code, so the system prompt has to explain it,
+        and its plane example has to actually run on lightd's runtime."""
+        import re
+
+        from lightd.lua import Pattern
+
+        prompt = build_messages([{"role": "user", "content": "slower"}],
+                                source="function plane(x, y, t, p, n) return x, y, 0 end", name="sweep")
+        system = prompt[0]["content"]
+        for needle in ("plane(x, y, t, p, n)", "p.width", "p.height", "y grows downward", "keep `plane()`"):
+            self.assertIn(needle, system)
+        self.assertIn("function plane(x, y, t, p, n) return x, y, 0 end", prompt[1]["content"])
+        examples = [b for b in re.findall(r"```lua\n(.*?)```", system, re.S) if "function plane(" in b]
+        self.assertTrue(examples)
+        for src in examples:
+            pat = Pattern(src)
+            self.assertTrue(pat.has_plane)
+            pat.set_plane_coords("k", [0.0, 0.5, 1.0], [0.0, 0.5, 1.0])
+            self.assertEqual(len(pat.render_plane("k", 3, 1760000000.0, width=1800, height=460)), 9)
+        from wled_sequencer.pattern_docs import render
+
+        docs = render("http://localhost")
+        self.assertIn("## Plane patterns (2D, by position)", docs)  # the /docs guide gets it too
+        self.assertNotIn("can't be used in scenes", docs)  # stale
+
     def test_must_end_with_user(self):
         with self.assertRaises(ValueError):
             build_messages([{"role": "assistant", "content": "hi"}])

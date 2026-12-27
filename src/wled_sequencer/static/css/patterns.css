@@ -1,9 +1,9 @@
 /**
- * Interface (/interface). Builds on config.css tokens and components.
+ * Lights (/interface). Builds on config.css tokens and components.
  *
  * Layout: Scenes + Library on the left; on the right the Selected panel, then the board: one grid row per strip,
- * [on-deck slot] [arrow / sticky Send] [light]. The deck half carries a warm staging tint, the Lights half a
- * darker live surface; the Send rail sits between them as the seam.
+ * [on-deck slot] [arrow / sticky Send] [light]. The deck and Lights columns each sit in a white panel with a light
+ * grey border; the Send rail sits between them as the seam.
  */
 
 [hidden] { display: none !important; }
@@ -107,20 +107,24 @@
 /* ---------- the board: On deck | Send | Lights ---------- */
 
 .board {
-  padding: 10px 12px 12px;
+  padding: 10px; /* = the panels' reach, so their outer edges line up with the Selected card above */
+  /* no card of its own: the two bordered panels are the frame */
+  background: transparent; border: 0; box-shadow: none;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 84px minmax(0, 1.15fr);
-  column-gap: 6px;
+  column-gap: 14px;
   row-gap: 4px;
   align-items: center;
-  /* The two halves' surfaces: a warm staging tint vs a darker live one (derived from the shared tokens). */
-  --deck-tint: color-mix(in srgb, var(--warn-soft) 65%, var(--surface));
-  --live-tint: color-mix(in srgb, var(--surface-2) 80%, #000);
 }
-/* Full-height tint backs (grid-row span set by patterns.js); everything else paints above them. */
-.board-tint { position: relative; z-index: 0; pointer-events: none; border-radius: 10px; align-self: stretch; }
-.tint-deck { grid-column: 1; background: var(--deck-tint); }
-.tint-live { grid-column: 3; background: var(--live-tint); }
+/* The On deck and Lights panels: full-height frames behind each column (grid-row span set by patterns.js), white with
+   a light grey border, reaching ~10px past the column so the content sits padded inside. Everything paints above. */
+.board-tint {
+  position: relative; z-index: 0; pointer-events: none; align-self: stretch;
+  margin: -10px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+}
+.tint-deck { grid-column: 1; }
+.tint-live { grid-column: 3; }
 .board-head, .dk, .dk-arrow, .pe-chan, .grp-head, .grp-note, .board-empty { position: relative; z-index: 1; }
 .board-head { display: flex; align-items: center; gap: 8px; grid-row: 1; min-height: 30px; flex-wrap: wrap; }
 .board-head h2 { margin: 0; }
@@ -152,7 +156,7 @@
 .grp-head {
   grid-column: 1 / -1; grid-row: var(--r);
   display: flex; align-items: center; gap: 6px;
-  margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+  margin-top: 10px; padding-top: 4px; /* no divider: it would cut across both panels and the gutter */
 }
 .grp-head strong { font-size: 13px; }
 .grp-note { grid-column: 1 / -1; grid-row: var(--r); }
@@ -371,30 +375,31 @@ body.modal-open { overflow: hidden; }
 }
 
 /* ---------- narrow screens (phones, small tablets) ----------
-   Pickers, then Selected, then one row per strip (deck slot above its light), Send pinned to the bottom. */
+   Pickers, then Selected, then the board: one row per strip, deck slot left and its light right, Send pinned to the
+   bottom. */
 
 @media (max-width: 900px) {
+  /* phones: the lightd pill shrinks to its coloured dot so the page pills fit beside the output switch */
+  #lightd-status { font-size: 0; gap: 0; padding: 6px; }
   .pe-layout { grid-template-columns: minmax(0, 1fr); padding: 12px 12px 76px; gap: 12px; }
   .pe-library .pe-list, .pe-library .column-head { display: none; }
   .pe-pick { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .pe-pick select { flex: 1 1 140px; min-width: 0; }
   .selp { grid-template-columns: minmax(0, 1fr); padding: 12px; }
 
-  .board { display: block; padding: 10px; }
-  .board-tint { display: none; }  /* the tints move onto each row's slot and light */
-  .board-head { margin-bottom: 4px; }
-  .bh-lights { margin-top: 6px; }
-  .grp-head { margin-top: 10px; padding-top: 8px; }
+  /* The board keeps its columns: deck slot left, its light right (50/50), each under its panel's header. The arrow
+     column collapses to nothing and Send moves to the bar pinned at the bottom. */
+  .board { grid-template-columns: minmax(0, 1fr) 0 minmax(0, 1fr); column-gap: 10px; padding: 7px; }
+  .board-tint { margin: -7px; }
+  .board-head { margin-bottom: 4px; align-self: start; }
+  .board-head h2 { font-size: 14px; }
+  .grp-head { margin-top: 10px; padding-top: 4px; }
+  .grp-head:not(.planes-head) > .muted { display: none; } /* the board model name would run across both panels */
   .grp-note { padding: 4px 0 4px 4px; }
-  .dk-row {
-    display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; align-items: center;
-    padding: 6px 0; border-top: 1px solid var(--border);
-  }
-  .grp-head + .dk-row { border-top: 0; }
-  .dk-row > * { grid-row: auto; }
-  .dk, .dk.staged { grid-column: 1; grid-row: 1; background: var(--deck-tint); border-radius: 6px; }
   .dk-arrow { display: none; }
-  .pe-chan { grid-column: 1; grid-row: 2; padding: 2px 4px; background: var(--live-tint); border-radius: 6px; }
+  .dk { padding: 4px 5px; }
+  .pe-chan { padding: 2px 2px; gap: 4px; }
+  .pe-chan .meta { display: none; }
 
   .send-rail {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;

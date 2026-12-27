@@ -54,7 +54,7 @@ function parseReply(text) {
   return parts;
 }
 
-const isLua = (part) => part.kind === "code" && (part.lang === "lua" || (!part.lang && /function\s+pixel\s*\(/.test(part.code)));
+const isLua = (part) => part.kind === "code" && (part.lang === "lua" || (!part.lang && /function\s+(pixel|plane)\s*\(/.test(part.code)));
 
 // The code to use from a reply: its last Lua block.
 function replyCode(text) {
@@ -159,6 +159,7 @@ function messageNode(m, { streaming = false } = {}) {
 
 function render(streamingMsg = null) {
   const log = $("assistant-log");
+  if (!log) return; // quick mode (the planes page): no chat panel, only askQuick()'s status line
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
   const nodes = chat.messages.map((m) => messageNode(m, { streaming: m === streamingMsg }));
   if (!nodes.length) {
@@ -246,7 +247,7 @@ async function ask(text, { repairs = 0, auto = false, forceApply = false } = {})
   await new Promise((resolve) => requestAnimationFrame(resolve));
   const result = check(code);
   reply.status = "";
-  if (result === "" && (forceApply || $("assistant-autoapply").checked)) {
+  if (result === "" && (forceApply || $("assistant-autoapply")?.checked)) {
     host.apply(code);
     return { applied: true, error: null };
   }
@@ -284,7 +285,9 @@ function send(e) {
 
 // ---------- setup ----------
 
-export async function initAssistant(hooks) {
+/** hooks: getSource, getName, apply(code), applyAsNew(code), check(code) -> "" | error | null, banner.
+ *  panel: false for pages without the chat panel (#assistant…): only askQuick() is used there. */
+export async function initAssistant(hooks, { panel = true } = {}) {
   host = hooks;
   let info;
   try {
@@ -294,6 +297,7 @@ export async function initAssistant(hooks) {
   }
   if (!info.enabled) return false;
   enabled = true;
+  if (!panel) return true;
   $("assistant").hidden = false;
   $("assistant-model").textContent = info.display_name || info.model || info.active?.display_name || "AI assistant";
   $("assistant-form").addEventListener("submit", send);

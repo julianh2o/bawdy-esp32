@@ -10,17 +10,22 @@
   <meta name="theme-color" content="#202145">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>Wand · Lights</title>
+  <title>Wand</title>
   <link rel="stylesheet" href="/css/dashboard.css?v=1">
   <link rel="stylesheet" href="/css/wand.css?v=1">
+  <link rel="stylesheet" href="/css/nav.css?v=1">
 </head>
 <body class="wand-page">
   <header class="top">
-    <h1><span class="petal" aria-hidden="true">✿</span> Wand</h1>
-    <nav>
-      <a href="/">Lights</a>
-      <a href="/interface">Patterns</a>
+    <span class="petal" aria-hidden="true">✿</span>
+    <h1 class="vh">Wand</h1>
+    <nav class="pagenav" aria-label="Pages">
+      <a class="pg" href="/">Controls</a>
+      <a class="pg" href="/interface">Lights</a>
+      <a class="pg" href="/planes">Planes</a>
+      <a class="pg" href="/wand" aria-current="page">Wand</a>
     </nav>
+    <script>document.querySelector('.pagenav [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });</script>
   </header>
 
   <main class="wand">
