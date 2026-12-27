@@ -3,21 +3,23 @@
 from __future__ import annotations
 import json
 import logging
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from wled import WledController, WledError
 
 from lightd import logs
-from lightd.config import ConfigError, ControllerStore
+from lightd.config import ConfigError, ControllerStore, write_json_atomic
 from lightd.lua import RUNTIME_PATH, PatternError, Pattern
 from lightd.patterns import LibraryError, PatternLibrary
 from lightd.planes import MAX_GUIDE_BYTES, PlaneError, PlaneStore, channel_coords, resolve
 from lightd.registry import Registry
 from lightd.runs import OverlayConflict, RunManager
-from lightd.scenes import SceneError, SceneStore, is_active
+from lightd.scenes import SceneError, SceneStore, is_active, overlap_warnings
 from lightd.segments import SegmentError, clean_segments, entry_status
 from lightd.targets import Target, TargetError
 
@@ -58,6 +60,48 @@ class Lightd:
         self.logs = log_buffer if log_buffer is not None else logs.buffer
         self.planes = planes if planes is not None else PlaneStore(None)
         self.planes.on_change = self._plane_changed
+        self.scenes.planes = self  # scenes with plane entries look planes up through plane_info / plane_coords
+        self._channels_sig: Any = None
+        if hasattr(loop, "before_frame"):
+            loop.before_frame = self.sync_plane_runs
+
+    def plane_info(self, plane_id: str) -> dict[str, Any] | None:
+        """For scenes: a plane's size and the channels its items map (None if there's no such plane)."""
+        try:
+            plane = self.planes.get(plane_id)
+        except PlaneError:
+            return None
+        targets = sorted({i["target"] for i in plane["items"] if not i.get("hidden")})
+        return {"id": plane_id, "name": plane["name"], "width": plane["width"], "height": plane["height"],
+                "targets": targets}
+
+    def start_plane_run(self, plane_id: str, pattern: str | None = None, source: str | None = None,
+                        params: dict[str, Any] | None = None, brightness: Any = None, scene: str | None = None,
+                        save: bool = True) -> Any:
+        plane = self.planes.get(plane_id)
+        return self.runs.start_plane_run(plane_id, self.plane_coords(plane), plane["width"], plane["height"],
+                                         pattern=pattern, source=source, params=params, brightness=brightness,
+                                         scene=scene, save=save)
+
+    def sync_plane_runs(self, force: bool = False) -> None:
+        """Re-place every plane run's LEDs when the boards' channels change (and once at start, after a restore).
+        Plane runs whose plane is gone end. Runs on the render thread, before plane runs render."""
+        if not self.runs.plane_runs():
+            self._channels_sig = None
+            return
+        lengths, pending = self.channel_lengths()
+        sig = (tuple(sorted(lengths.items())), tuple(sorted(pending)))
+        if sig == self._channels_sig and not force:
+            return
+        self._channels_sig = sig
+        for pr in self.runs.plane_runs():
+            try:
+                plane = self.planes.get(pr.plane)
+            except PlaneError:
+                log.info("Plane %s is gone: its plane run stops", pr.plane)
+                self.runs.stop_plane_run(pr.plane)
+                continue
+            self.runs.update_plane_coords(pr.plane, self.plane_coords(plane), plane["width"], plane["height"])
 
     def channel_lengths(self) -> tuple[dict[str, int], set[str]]:
         """Live channel lengths by target, and the ids of controllers whose channels aren't known yet (offline)."""
@@ -85,15 +129,68 @@ class Lightd:
         return {Target.parse(t): c for t, c in channel_coords(plane, lengths).items()}
 
     def _plane_changed(self, plane_id: str) -> None:
-        """Keep a running test in step with edits to its plane (or end it when the plane is deleted)."""
-        if self.runs.plane_test(plane_id) is None:
-            return
+        """Keep a running test and plane run in step with edits to its plane (or end them when it's deleted)."""
         try:
             plane = self.planes.get(plane_id)
         except PlaneError:
-            self.runs.stop_plane_test(plane_id)
+            if self.runs.plane_test(plane_id) is not None:
+                self.runs.stop_plane_test(plane_id)
+            self.runs.stop_plane_run(plane_id)
             return
-        self.runs.update_plane_test(plane_id, coords=self.plane_coords(plane), width=plane["width"], height=plane["height"])
+        if self.runs.plane_test(plane_id) is None and self.runs.plane_run(plane_id) is None:
+            return
+        coords = self.plane_coords(plane)
+        if self.runs.plane_test(plane_id) is not None:
+            self.runs.update_plane_test(plane_id, coords=coords, width=plane["width"], height=plane["height"])
+        self.runs.update_plane_coords(plane_id, coords, plane["width"], plane["height"])
+
+    def import_plane_shaders(self) -> list[str]:
+        """One-time move of planes' shaders into the library (plane patterns live there now). Each plane's shader that
+        defines plane() is saved under a free name (from its first comment line, e.g. ``diagonal-rainbow``), unless
+        the library already has that exact code. The plane keeps its scratch copy. Remembered per plane in
+        ``<user patterns>/.plane-shaders-imported.json``, so it runs once. Returns the names saved."""
+        user_dir = self.library.user_dir
+        if user_dir is None:
+            return []
+        marker = Path(user_dir) / ".plane-shaders-imported.json"
+        try:
+            done = set(json.loads(marker.read_text(encoding="utf-8")).get("planes", [])) if marker.is_file() else set()
+        except (OSError, ValueError):
+            done = set()
+        saved: list[str] = []
+        todo = [p for p in self.planes.list() if p["id"] not in done]
+        if not todo:
+            return []
+        known = set()
+        for name in self.library.names():
+            try:
+                known.add(self.library.source(name).strip())
+            except LibraryError:
+                pass
+        for plane in todo:
+            source = ((plane.get("shader") or {}).get("source") or "")
+            try:
+                ok = bool(source.strip()) and Pattern(source).has_plane
+            except PatternError:
+                ok = False
+            if ok and source.strip() not in known:
+                first = next((ln.strip().lstrip("-").strip() for ln in source.splitlines() if ln.strip().startswith("--")), "")
+                words = re.findall(r"[a-z0-9]+", first.lower())[:2]
+                name = self.library.free_name("-".join(words) if words else f"{plane['id']}-shader")
+                try:
+                    self.library.save(name, source)
+                    known.add(source.strip())
+                    saved.append(name)
+                    log.info("Plane %s: its shader is now library pattern %s", plane["id"], name)
+                except (LibraryError, PatternError) as e:
+                    log.warning("Plane %s: couldn't save its shader to the library: %s", plane["id"], e)
+                    continue
+            done.add(plane["id"])
+        try:
+            write_json_atomic(marker, {"planes": sorted(done)})
+        except OSError as e:
+            log.warning("Could not write %s: %s", marker, e)
+        return saved
 
     @property
     def browser(self) -> Any:
@@ -118,9 +215,10 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
             "last_frame_ms": round(app.loop.last_frame_ms, 2),
             "controllers": {"total": len(entries), "online": sum(1 for e in entries if e.online)},
             "runs": len(runs),
+            "plane_runs": len(app.runs.plane_runs()),
             "overlays": len(app.runs.overlays()),
             "output": app.runs.output,
-            "errors": [{"run": r.id, **r.error} for r in runs if r.error],
+            "errors": [{"run": r.id, **r.error} for r in [*runs, *app.runs.plane_runs()] if r.error],
         }
 
     if head == "logs" and len(parts) == 1 and method == "GET":
@@ -218,17 +316,31 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
         if len(parts) == 1:
             if method == "GET":
                 return 200, {"runs": [r.to_dict() for r in app.runs.runs()],
-                             "overlays": [o.to_dict() for o in app.runs.overlays()]}
+                             "plane_runs": [r.to_dict() for r in app.runs.plane_runs()],
+                             "overlays": [o.to_dict() for o in app.runs.overlays()],
+                             "superseded": app.runs.superseded()}
             if method == "POST":
+                if body.get("plane") is not None:
+                    if not isinstance(body["plane"], str):
+                        raise ApiError(400, "'plane' must be a plane id")
+                    if body.get("targets") is not None:
+                        raise ApiError(400, "Send 'plane' or 'targets', not both")
+                    source = body.get("source")
+                    if source is not None and not isinstance(source, str):
+                        raise ApiError(400, "'source' must be Lua code")
+                    pr = app.start_plane_run(body["plane"], pattern=body.get("pattern"), source=source,
+                                             params=body.get("params"), brightness=body.get("brightness"))
+                    return 200, {**pr.to_dict(), "superseded": app.runs.superseded()}
                 run = app.runs.start(body.get("targets"), pattern=body.get("pattern"), source=body.get("source"),
                                      params=body.get("params"))
                 return 200, run.to_dict()
         if len(parts) == 2:
             try:
                 if method == "GET":
-                    return 200, app.runs.get(parts[1]).to_dict()
+                    pr = app.runs.plane_run_by_id(parts[1])
+                    return 200, (pr or app.runs.get(parts[1])).to_dict()
                 if method == "PATCH":
-                    return 200, app.runs.update(parts[1], body.get("params", {})).to_dict()
+                    return 200, app.runs.update(parts[1], body.get("params", {}), body.get("brightness")).to_dict()
                 if method == "DELETE":
                     app.runs.stop(parts[1])
                     return 200, {"status": "ok"}
@@ -238,16 +350,18 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
     if head == "scenes":
         if len(parts) == 1 and method == "GET":
             assignments = app.runs.assignments()
-            return 200, {"scenes": [{**s, "active": is_active(s["name"], s["entries"], assignments)}
+            return 200, {"scenes": [{**s, "active": is_active(s["name"], s["entries"], assignments, app.runs.plane_run)}
                                     for s in app.scenes.list()]}
         if len(parts) >= 2:
             name = parts[1]
             if len(parts) == 2:
                 if method == "GET":
                     scene = app.scenes.get(name)
-                    return 200, {**scene, "active": is_active(name, scene["entries"], app.runs.assignments())}
+                    return 200, {**scene, "active": is_active(name, scene["entries"], app.runs.assignments(),
+                                                              app.runs.plane_run)}
                 if method == "PUT":
-                    return 200, app.scenes.save(name, body.get("entries"), zone=body.get("zone"))
+                    scene = app.scenes.save(name, body.get("entries"), zone=body.get("zone"))
+                    return 200, {**scene, "warnings": overlap_warnings(scene["entries"], app)}
                 if method == "DELETE":
                     app.scenes.delete(name)
                     return 200, {"status": "ok"}
@@ -287,7 +401,8 @@ def _rev(body: dict[str, Any], query: dict[str, str]) -> Any:
 
 def _plane_view(app: Lightd, plane: dict[str, Any], **extra: Any) -> dict[str, Any]:
     test = app.runs.plane_test(plane["id"])
-    return {**plane, "test": test.to_dict() if test else None, **extra}
+    run = app.runs.plane_run(plane["id"])
+    return {**plane, "test": test.to_dict() if test else None, "run": run.to_dict() if run else None, **extra}
 
 
 def _color(value: Any) -> tuple[int, int, int]:
@@ -321,7 +436,8 @@ def _planes(app: Lightd, method: str, parts: list[str], body: Any, query: dict[s
                             "rev": plane["rev"], "updated": plane.get("updated"), "items": len(plane["items"]),
                             "leds": len(resolved["leds"]), "warnings": len(resolved["warnings"]),
                             "coverage": resolved["coverage"], "guide": bool(plane.get("guide")),
-                            "testing": app.runs.plane_test(plane["id"]) is not None})
+                            "testing": app.runs.plane_test(plane["id"]) is not None,
+                            "playing": (pr.name or "editor code") if (pr := app.runs.plane_run(plane["id"])) else None})
             return 200, {"planes": out}
         if method == "POST":
             return 200, _plane_view(app, store.create(body))

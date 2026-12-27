@@ -63,6 +63,10 @@ def main(argv: list[str] | None = None) -> int:
     app.registry.start()
     for err in app.runs.restore():
         log.warning("Could not restore run: %s", err)
+    try:
+        app.import_plane_shaders()
+    except Exception:  # never keep lightd from starting over this
+        log.exception("Moving plane shaders into the library failed")
     app.loop.start()
     server = ApiServer(app, args.host, args.port)
     server.start()

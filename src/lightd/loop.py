@@ -14,7 +14,7 @@ from wled import WledError
 
 from lightd.lua import PatternError
 from lightd.registry import Registry
-from lightd.runs import PlaneTest, RunManager
+from lightd.runs import PlaneRun, PlaneTest, RunManager, composite
 from lightd.targets import Target
 
 DEFAULT_FPS = 30.0
@@ -45,6 +45,9 @@ class RenderLoop:
         self.last_frame_ms = 0.0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # Called on the render thread before each frame's plane runs render (Lightd keeps their LED positions in step
+        # with the boards' channels there).
+        self.before_frame: Any = None
         self._sending = True
 
     def step(self, now: float | None = None) -> None:
@@ -78,6 +81,15 @@ class RenderLoop:
                 ov.pattern.set_api_values(api_values, api_version)
             for i, t in enumerate(ov.targets):
                 overlay_ordinals[t] = (i, len(ov.targets))
+        if self.before_frame is not None:
+            self.before_frame()
+        plane_runs = self.runs.plane_assignments()
+        plane_ordinals: dict[tuple[str, Target], tuple[int, int]] = {}
+        for pr in self.runs.plane_runs():
+            pr.apply_pending()
+            pr.pattern.set_api_values(api_values, api_version)
+            for i, t in enumerate(pr.targets):
+                plane_ordinals[(pr.id, t)] = (i, len(pr.targets))
 
         for entry in self.registry.entries():
             controller = entry.controller
@@ -94,25 +106,48 @@ class RenderLoop:
                         buffers[ch.index] = scale(data, level)
                     continue
                 run = assignments.get(target)
-                if run is None:
+                prs = plane_runs.get(target) if ch.length else None
+                if run is None and not prs:
                     continue
-                try:
-                    strip, strips = ordinals.get(target, (0, 1))
-                    data = run.pattern.render(
-                        ch.length, now, entry.reversed(ch.index), rgbw=ch.bytes_per_pixel == 4, strip=strip, strips=strips,
-                    )
-                    run.last_frames[target] = data
-                    run.error = None
-                except PatternError as e:
-                    run.record_error(e)
-                    data = run.last_frames.get(target)  # keep showing the last good frame
+                data = None
+                if run is not None:
+                    try:
+                        strip, strips = ordinals.get(target, (0, 1))
+                        data = run.pattern.render(
+                            ch.length, now, entry.reversed(ch.index), rgbw=ch.bytes_per_pixel == 4, strip=strip, strips=strips,
+                        )
+                        run.last_frames[target] = data
+                        run.error = None
+                    except PatternError as e:
+                        run.record_error(e)
+                        data = run.last_frames.get(target)  # keep showing the last good frame
+                    if data:
+                        data = scale(data, self.runs.brightness(target))
+                for pr in prs or ():
+                    # The plane takes only the LEDs it maps; the strip run keeps the rest (dark without one).
+                    top = self._render_plane_run(pr, target, ch, entry, now, plane_ordinals.get((pr.id, target), (0, 1)))
+                    if top is not None:
+                        data = composite(data, scale(top, pr.brightness), pr.masks.get(target, []), ch.length,
+                                         ch.bytes_per_pixel, entry.reversed(ch.index))
                 if data:
-                    buffers[ch.index] = scale(data, self.runs.brightness(target))
+                    buffers[ch.index] = data
             try:
                 controller.send_channels(buffers)
             except WledError:
                 pass
         self.frames += 1
+
+    @staticmethod
+    def _render_plane_run(pr: PlaneRun, target: Target, ch: Any, entry: Any, now: float,
+                          ordinal: tuple[int, int]) -> bytes | None:
+        try:
+            data = pr.render(target, ch.length, now, entry.reversed(ch.index), ch.bytes_per_pixel == 4, *ordinal)
+        except PatternError as e:
+            pr.record_error(e)
+            return pr.last_frames.get(target)
+        pr.last_frames[target] = data
+        pr.error = None
+        return data
 
     @staticmethod
     def _render_overlay(ov: Any, target: Target, ch: Any, entry: Any, now: float, ordinal: tuple[int, int]) -> bytes | None:

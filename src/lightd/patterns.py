@@ -15,6 +15,14 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 MAX_SOURCE_BYTES = 64 * 1024
 
 
+def pattern_kind(p: Pattern) -> str:
+    """``plane`` (only ``plane()``: plays on planes), ``both`` (``plane()`` and ``pixel()``: planes and strips) or
+    ``strip`` (``pixel()``)."""
+    if p.has_plane:
+        return "both" if p.has_pixel else "plane"
+    return "strip"
+
+
 class LibraryError(ValueError):
     def __init__(self, message: str, status: int = 400) -> None:
         super().__init__(message)
@@ -71,7 +79,13 @@ class PatternLibrary:
         if found is None:
             raise LibraryError(f"No pattern named '{name}'", 404)
         path, builtin_file = found
-        return {**self._info(name, path, not builtin_file), "source": path.read_text(encoding="utf-8")}
+        source = path.read_text(encoding="utf-8")
+        info = {**self._info(name, path, not builtin_file), "source": source}
+        try:
+            info["kind"] = pattern_kind(Pattern(source))
+        except PatternError:
+            info["kind"] = "strip"
+        return info
 
     def source(self, name: str) -> str:
         return self.get(name)["source"]
@@ -85,9 +99,12 @@ class PatternLibrary:
                 continue
             item = self._info(name, found[0], not found[1])
             try:
-                item["params"] = Pattern(found[0].read_text(encoding="utf-8")).schema
+                compiled = Pattern(found[0].read_text(encoding="utf-8"))
+                item["params"] = compiled.schema
+                item["kind"] = pattern_kind(compiled)
             except PatternError as e:
                 item["error"] = e.to_dict()
+                item["kind"] = "strip"
             out.append(item)
         return out
 
@@ -99,10 +116,20 @@ class PatternLibrary:
             raise LibraryError("Pattern names use lowercase letters, digits, '-' and '_' (max 64)")
         if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
             raise LibraryError("Pattern source is too large")
-        Pattern(source)  # raises PatternError
+        kind = pattern_kind(Pattern(source))  # raises PatternError
         self.user_dir.mkdir(parents=True, exist_ok=True)
         (self.user_dir / f"{name}.lua").write_text(source, encoding="utf-8")
-        return self._info(name, self.user_dir / f"{name}.lua", True)
+        return {**self._info(name, self.user_dir / f"{name}.lua", True), "kind": kind}
+
+    def free_name(self, base: str) -> str:
+        """``base`` (made a valid name), or ``base-2``, ``base-3``... if that's taken."""
+        base = re.sub(r"[^a-z0-9_-]+", "-", base.lower()).strip("-")[:58] or "pattern"
+        if not NAME_RE.match(base):
+            base = f"p-{base}"[:58]
+        name, n = base, 2
+        while self._path(name) is not None:
+            name, n = f"{base}-{n}", n + 1
+        return name
 
     def delete(self, name: str) -> None:
         """Delete a user pattern, or an edited built-in's copy (reverting to the built-in)."""

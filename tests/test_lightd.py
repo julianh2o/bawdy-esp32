@@ -232,12 +232,12 @@ class TestLibrary(unittest.TestCase):
 
     def test_edit_and_revert_builtin(self):
         original = self.lib.source("rainbow")
-        self.assertEqual(self.lib.save("rainbow", RED), {"name": "rainbow", "builtin": True, "modified": True})
+        self.assertEqual(self.lib.save("rainbow", RED), {"name": "rainbow", "builtin": True, "modified": True, "kind": "strip"})
         self.assertEqual(self.lib.get("rainbow")["source"], RED)  # the edited copy is used
         self.assertTrue({p["name"]: p for p in self.lib.list()}["rainbow"]["modified"])
         self.assertEqual((REPO / "patterns" / "rainbow.lua").read_text(), original)  # built-in untouched
         self.lib.delete("rainbow")  # revert
-        self.assertEqual(self.lib.get("rainbow"), {"name": "rainbow", "builtin": True, "modified": False, "source": original})
+        self.assertEqual(self.lib.get("rainbow"), {"name": "rainbow", "builtin": True, "modified": False, "source": original, "kind": "strip"})
         with self.assertRaises(LibraryError):
             self.lib.delete("rainbow")  # nothing left to revert
 
