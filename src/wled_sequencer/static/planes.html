@@ -3,62 +3,62 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Planes · Lights</title>
+  <title>Planes</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <meta name="theme-color" content="#202145">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
   <link rel="stylesheet" href="/css/config.css?v=1">
-  <link rel="stylesheet" href="/css/planes.css?v=5">
+  <link rel="stylesheet" href="/css/planes.css?v=6">
+  <link rel="stylesheet" href="/css/nav.css?v=1">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/lua/lua.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
 </head>
 <body class="planes-page">
-  <header class="topbar">
-    <div class="topbar-title">
-      <a href="/config" class="back-link" title="Back to setup">← Setup</a>
-      <h1>Planes</h1>
-      <span id="daemon-status" class="pill">lightd…</span>
-    </div>
+  <header class="topbar with-pills">
+    <h1 class="vh">Planes</h1>
+    <nav class="pagenav" aria-label="Pages">
+      <a class="pg" href="/">Controls</a>
+      <a class="pg" href="/interface">Lights</a>
+      <a class="pg" href="/planes" aria-current="page">Planes</a>
+      <a class="pg" href="/wand">Wand</a>
+    </nav>
+    <script>document.querySelector('.pagenav [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });</script>
     <div class="topbar-actions">
       <span id="save-status" class="muted small"></span>
-      <a href="/interface" class="back-link">Patterns</a>
+      <span id="daemon-status" class="pill">lightd…</span>
     </div>
   </header>
 
   <div id="banner" class="banner" hidden></div>
 
   <main class="pl-layout">
-    <aside class="pl-list" aria-labelledby="planes-heading">
-      <div class="column-head">
-        <h2 id="planes-heading">Planes</h2>
-        <button id="new-plane-btn" class="btn btn-small" type="button">+ New</button>
-      </div>
-      <form id="new-plane-form" class="pl-new" hidden>
-        <label>Name <input id="np-name" required maxlength="100" placeholder="Garage door"></label>
-        <div class="row">
-          <label>Width <input id="np-width" type="number" min="1" step="any" value="200" required> cm</label>
-          <label>Height <input id="np-height" type="number" min="1" step="any" value="100" required> cm</label>
-        </div>
-        <div class="row">
-          <button class="btn btn-primary btn-small" type="submit">Create</button>
-          <button class="btn btn-small" type="button" id="np-cancel">Cancel</button>
-        </div>
-      </form>
-      <ul id="plane-list" class="pl-items"></ul>
-      <p class="muted small pl-hint">A plane is a flat surface (a wall, a door). Lay its LEDs out over a photo, then try 2D
-        patterns on exactly those LEDs.</p>
-    </aside>
-
     <section class="pl-stage" aria-label="Plane canvas">
       <div class="pl-toolbar" role="toolbar" aria-label="Tools">
+        <span class="pl-picker">
+          <select id="plane-select" aria-label="Plane" title="The plane you're editing"></select>
+          <span class="pl-new-wrap">
+            <button id="new-plane-btn" class="btn btn-small" type="button" aria-haspopup="dialog" aria-expanded="false">+ New</button>
+            <form id="new-plane-form" class="pl-new" hidden aria-label="New plane">
+              <label>Name <input id="np-name" required maxlength="100" placeholder="Garage door"></label>
+              <div class="row">
+                <label>Width <input id="np-width" type="number" min="1" step="any" value="200" required> cm</label>
+                <label>Height <input id="np-height" type="number" min="1" step="any" value="100" required> cm</label>
+              </div>
+              <div class="row">
+                <button class="btn btn-primary btn-small" type="submit">Create</button>
+                <button class="btn btn-small" type="button" id="np-cancel">Cancel</button>
+              </div>
+            </form>
+          </span>
+        </span>
         <div class="seg" id="tools">
           <button type="button" data-tool="select" title="Select / move (V)" class="on">Select</button>
           <button type="button" data-tool="led" title="Place single LEDs (L)">LED</button>
           <button type="button" data-tool="run" title="Draw a run: click points, double-click or Enter to finish (P)">Run</button>
-          <button type="button" data-tool="guide" title="Move, scale and rotate the guide photo (G)">Guide</button>
+          <button type="button" data-tool="guide" title="Move, rotate and skew the guide photo (G)">Guide</button>
         </div>
         <label class="tb-field" title="New LEDs and runs go on this channel">Strip
           <select id="active-target"></select></label>
@@ -69,47 +69,67 @@
           <label class="tb-field" title="cm between LEDs (60/m = 1.667)">Spacing <input id="run-spacing" type="number" min="0.01" step="any" value="1.667"></label>
           <label class="tb-field" title="Empty: as many as fit the path">Count <input id="run-count" type="number" min="1" step="1" placeholder="auto"></label>
         </span>
-        <span class="spacer"></span>
         <label class="tb-field" title="Grid size in cm">Grid <input id="grid-size" type="number" min="0.1" step="any" value="5"></label>
         <label class="switch small" title="Snap to grid and to existing points"><input type="checkbox" id="snap" checked> Snap</label>
         <label class="switch small" title="Light an item on the real strip when you hover it"><input type="checkbox" id="hover-identify" checked> Identify</label>
-        <button type="button" class="btn btn-small" id="undo-btn" title="Undo (Ctrl+Z)">↶</button>
-        <button type="button" class="btn btn-small" id="redo-btn" title="Redo (Ctrl+Shift+Z)">↷</button>
-        <button type="button" class="btn btn-small" id="fit-btn" title="Zoom to fit (0)">Fit</button>
+        <span class="tb-pair">
+          <button type="button" class="btn btn-small" id="undo-btn" title="Undo (Ctrl+Z)" aria-label="Undo">↶</button>
+          <button type="button" class="btn btn-small" id="redo-btn" title="Redo (Ctrl+Shift+Z)" aria-label="Redo">↷</button>
+        </span>
+        <button type="button" class="btn btn-small" id="fit-btn" title="Zoom to fit the plane (0)">Fit</button>
       </div>
       <div class="pl-canvas-wrap" id="canvas-wrap">
         <canvas id="canvas" tabindex="0" aria-label="Plane editor"></canvas>
-        <div id="empty-state" class="pl-empty" hidden>Create a plane to start.</div>
+        <div id="empty-state" class="pl-empty" hidden>
+          <div>
+            <p><strong>No planes yet.</strong> Create one with <b>+ New</b>.</p>
+            <p class="muted small">A plane is a flat surface (a wall, a door). Lay its LEDs out over a photo, then try 2D
+              patterns on exactly those LEDs.</p>
+          </div>
+        </div>
         <div id="cursor-readout" class="pl-readout mono"></div>
       </div>
-      <section class="pl-shader" id="shader" aria-labelledby="shader-heading">
-        <div class="pl-shader-head">
-          <button type="button" id="shader-toggle" class="linklike" aria-expanded="true"><h2 id="shader-heading">Shader</h2></button>
-          <select id="example-select" aria-label="Load an example"><option value="">Examples…</option></select>
-          <span class="pl-shader-lib">
-            <select id="library-select" aria-label="Load a plane pattern from the library" title="Plane patterns from the library (the ones Interface shows with the plane icon)"><option value="">Load from library…</option></select>
-            <button type="button" class="btn btn-small" id="lib-save-btn" title="Save this shader as a library pattern, so it can go on deck and in scenes">Save to library…</button>
-          </span>
-          <label class="switch small" title="Animate the preview on the canvas"><input type="checkbox" id="preview-on" checked> Preview</label>
-          <label class="switch small" title="Dim red on the plane's strips where no LED is mapped (while sending)"><input type="checkbox" id="show-unmapped"> Show unmapped</label>
-          <span class="spacer"></span>
-          <span id="test-status" class="pill plain">not on the lights</span>
-          <button type="button" class="btn btn-primary btn-small" id="send-btn">Send to lights</button>
-        </div>
-        <div class="pl-shader-body">
-          <div class="pl-editor-col">
-            <div id="editor" class="pl-editor"></div>
-            <div id="shader-error" class="pl-error mono" hidden></div>
-          </div>
-          <div id="shader-params" class="pl-params"></div>
-        </div>
-      </section>
     </section>
 
     <aside class="pl-inspector" id="inspector" aria-label="Inspector"></aside>
+
+    <section class="pl-shader" id="shader" aria-labelledby="shader-heading">
+      <div class="pl-shader-head">
+        <button type="button" id="shader-toggle" class="linklike" aria-expanded="true"><h2 id="shader-heading">Shader</h2></button>
+        <select id="example-select" aria-label="Load an example"><option value="">Examples…</option></select>
+        <span class="pl-shader-lib">
+          <select id="library-select" aria-label="Load a plane pattern from the library" title="Plane patterns from the library (the ones the Lights page shows with the plane icon)"><option value="">Load from library…</option></select>
+          <button type="button" class="btn btn-small" id="lib-save-btn" title="Save this shader as a library pattern, so it can go on deck and in scenes">Save to library…</button>
+        </span>
+        <label class="switch small" title="Animate the preview on the canvas and in the square"><input type="checkbox" id="preview-on" checked> Preview</label>
+        <label class="switch small" id="guide-switch" title="Show the guide photo on the canvas (same as the inspector's Visible)" hidden><input type="checkbox" id="guide-on" checked> Guide</label>
+        <label class="switch small" title="Dim red on the plane's strips where no LED is mapped (while sending)"><input type="checkbox" id="show-unmapped"> Show unmapped</label>
+        <span class="spacer"></span>
+        <span class="pl-send">
+          <span id="test-status" class="pill plain">not on the lights</span>
+          <button type="button" class="btn btn-primary btn-small" id="send-btn">Send to lights</button>
+        </span>
+      </div>
+      <div class="pl-shader-body">
+        <div class="pl-editor-col">
+          <div id="editor" class="pl-editor"></div>
+          <div id="shader-error" class="pl-error mono" hidden></div>
+          <form id="ai-form" class="pl-ai" hidden>
+            <input type="text" id="ai-input" placeholder="make it slower and more purple…" aria-label="Ask the AI to change the shader" autocomplete="off">
+            <button type="submit" id="ai-send" class="btn btn-small btn-primary">✨ Apply</button>
+          </form>
+          <div id="ai-status" class="pl-ai-status small" hidden></div>
+        </div>
+        <div id="shader-params" class="pl-params"></div>
+        <div class="pl-square">
+          <canvas id="plane-square" width="64" height="64" aria-label="plane() on every pixel of a square"></canvas>
+          <span id="square-info" class="muted small"></span>
+        </div>
+      </div>
+    </section>
   </main>
 
   <input type="file" id="guide-file" accept="image/jpeg,image/png,image/webp" hidden>
-  <script type="module" src="/js/planes.js?v=7"></script>
+  <script type="module" src="/js/planes.js?v=8"></script>
 </body>
 </html>

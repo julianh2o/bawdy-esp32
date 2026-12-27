@@ -92,6 +92,42 @@ class TestWebServer(unittest.TestCase):
         self.assertNotIn("setup-banner", dash)
         self.assertNotIn('href="/config"', html)
 
+    def test_page_pills_on_every_page(self) -> None:
+        """Controls, Lights, Planes and Wand share one pill row, the current page marked; Setup (/config) stays
+        reachable by URL only."""
+        pills = {"/": "Controls", "/interface": "Lights", "/planes": "Planes", "/wand": "Wand"}
+        for page, name in pills.items():
+            status, html = self.get(page)
+            self.assertEqual(status, 200, page)
+            self.assertIn('href="/css/nav.css', html, page)
+            self.assertIn('<nav class="pagenav"', html, page)
+            for href, label in pills.items():
+                self.assertIn(f'href="{href}"', html, page)
+                self.assertIn(f">{label}</a>", html, page)
+            self.assertIn(f'href="{page}" aria-current="page">{name}</a>', html, page)
+            self.assertEqual(html.count('aria-current="page"'), 1, page)
+            self.assertNotIn('href="/config"', html, page)
+            self.assertIn(f"<title>{name}</title>", html, page)
+        _, lights = self.get("/interface")
+        self.assertNotIn(">Interface<", lights)  # renamed to Lights
+        self.assertIn('id="output-toggle"', lights)  # its page controls stay on the bar
+        self.assertEqual(self.get("/css/nav.css")[0], 200)
+
+    def test_planes_page_layout(self) -> None:
+        _, html = self.get("/planes")
+        for id_ in ("plane-select", "new-plane-btn", "new-plane-form", "guide-switch", "guide-on", "preview-on",
+                    "test-status", "send-btn", "plane-square", "ai-form", "ai-input", "ai-status", "inspector"):
+            self.assertIn(f'id="{id_}"', html)
+        self.assertNotIn('id="plane-list"', html)  # the list column became a dropdown
+        # Send sits right beside its status pill
+        self.assertRegex(html, r'<span class="pl-send">\s*<span id="test-status"[^>]*>[^<]*</span>\s*<button[^>]*id="send-btn"')
+        _, js = self.get("/js/planes.js")
+        for needle in ("pv_square", "pv_check", "drawWarpedGuide", "squareToQuad", "guide-unwarp", "askQuick"):
+            self.assertIn(needle, js)
+        _, assistant = self.get("/js/assistant.js")
+        self.assertIn("(pixel|plane)", assistant)  # replies with plane() code count as Lua
+        self.assertIn("panel = true", assistant)  # quick mode without the chat panel
+
     def test_app_icons_and_manifest_at_root(self) -> None:
         want = {
             "/favicon.svg": "image/svg+xml",

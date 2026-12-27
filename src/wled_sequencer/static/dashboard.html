@@ -10,16 +10,21 @@
   <meta name="theme-color" content="#202145">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>Lights</title>
+  <title>Controls</title>
   <link rel="stylesheet" href="/css/dashboard.css?v=visuals1">
+  <link rel="stylesheet" href="/css/nav.css?v=1">
 </head>
 <body>
   <header class="top">
-    <h1><span class="petal" aria-hidden="true">✿</span> Lights</h1>
-    <nav>
-      <a href="/interface">Patterns</a>
-      <a href="/wand">Wand</a>
+    <span class="petal" aria-hidden="true">✿</span>
+    <h1 class="vh">Controls</h1>
+    <nav class="pagenav" aria-label="Pages">
+      <a class="pg" href="/" aria-current="page">Controls</a>
+      <a class="pg" href="/interface">Lights</a>
+      <a class="pg" href="/planes">Planes</a>
+      <a class="pg" href="/wand">Wand</a>
     </nav>
+    <script>document.querySelector('.pagenav [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });</script>
   </header>
 
   <main>

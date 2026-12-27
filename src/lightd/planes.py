@@ -166,6 +166,14 @@ def validate_guide(raw: Any, current: dict[str, Any] | None) -> dict[str, Any] |
             if not isinstance(raw[key], bool):
                 raise PlaneError(f"'guide.{key}' must be true or false")
             g[key] = raw[key]
+    if "corners" in raw:  # perspective: where the photo's TL, TR, BR, BL corners land (plane cm); null clears it
+        if raw["corners"] is None:
+            g.pop("corners", None)
+        else:
+            c = raw["corners"]
+            if not isinstance(c, list) or len(c) != 4 or not all(isinstance(p, list) and len(p) == 2 for p in c):
+                raise PlaneError("'guide.corners' must be four [x, y] points (TL, TR, BR, BL) or null")
+            g["corners"] = [[round(_num(v, "guide.corners", -1e6, 1e6), 3) for v in p] for p in c]
     return g
 
 
@@ -713,8 +721,11 @@ class PlaneStore:
             # The guide image file isn't versioned: keep the current image, take the old placement if it had one.
             if snap.get("guide") and new.get("guide") and snap["guide"].get("file") == new["guide"].get("file"):
                 new["guide"] = {**new["guide"], **{k: snap["guide"][k] for k in
-                                                   ("x", "y", "width", "rotation", "opacity", "locked", "visible")
+                                                   ("x", "y", "width", "rotation", "opacity", "locked", "visible",
+                                                    "corners")
                                                    if k in snap["guide"]}}
+                if "corners" not in snap["guide"]:
+                    new["guide"].pop("corners", None)
             self._touch(new)
             self._planes[plane_id] = new
             self._save(plane_id)

@@ -226,7 +226,7 @@ an API call, so an agent can build and fix planes as well.
 | `PATCH /planes/<id> {name?, width?, height?, items?, guide?, shader?, rev?}` | Change any of these. `items` replaces the whole list; ids you send are kept |
 | `DELETE /planes/<id>` | Delete the plane and its guide photo (its history stays on disk) |
 | `PUT /planes/<id>/guide` (raw JPEG/PNG/WebP body, < 25 MB) | Set the guide photo. It's placed at 0,0 at plane width; the pixel size is recorded |
-| `GET` / `DELETE /planes/<id>/guide` | The photo itself / remove it. Move it with `PATCH {guide: {x, y, width, rotation, opacity, locked, visible}}` (rotation in degrees about its centre) |
+| `GET` / `DELETE /planes/<id>/guide` | The photo itself / remove it. Move it with `PATCH {guide: {x, y, width, rotation, opacity, locked, visible}}` (rotation in degrees about its centre). Perspective: `PATCH {guide: {corners: [[x, y] TL, TR, BR, BL]}}` (plane cm) pins the photo's four corners there and replaces x/y/width/rotation for drawing; `corners: null` goes back to the plain rectangle |
 | `POST /planes/<id>/items {...item}` or `{items: [...], rev?}` | Add items. Returns `added` (the new ids) |
 | `PUT /planes/<id>/items {items, rev}` | Replace all items |
 | `PATCH` / `DELETE /planes/<id>/items/<item>` | Change one item (any fields but `kind`) / remove it |

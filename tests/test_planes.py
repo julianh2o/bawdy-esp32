@@ -215,6 +215,26 @@ class TestStore(unittest.TestCase):
             self.store.get_guide("w")
         self.assertEqual(cm.exception.status, 404)
 
+    def test_guide_corners_round_trip_clear_and_restore(self):
+        self.store.create({"id": "w", "name": "Wall", "width": 200, "height": 100})
+        self.store.put_guide("w", PNG_1x1)
+        corners = [[0, 0], [210.5, -4], [195, 160], [3.25, 150.0004]]
+        plane = self.store.patch("w", {"guide": {"corners": corners, "opacity": 0.5}})
+        self.assertEqual(plane["guide"]["corners"], [[0, 0], [210.5, -4], [195, 160], [3.25, 150.0]])
+        self.assertEqual((plane["guide"]["width"], plane["guide"]["opacity"]), (200, 0.5))  # other fields kept
+        warped_rev = plane["rev"]
+        self.assertEqual(self.store.get("w")["guide"]["corners"][1], [210.5, -4])  # persisted
+        for bad in ([[0, 0], [1, 1], [2, 2]], [[0, 0], [1, 1], [2, 2], [3, "x"]], [[0, 0], [1, 1], [2, 2], [3]],
+                    [[0, 0], [1, 1], [2, 2], [float("inf"), 0]], "corners", [[0, 0], [1, 1], [2, 2], [True, 0]]):
+            with self.assertRaises(PlaneError, msg=repr(bad)):
+                self.store.patch("w", {"guide": {"corners": bad}})
+        plane = self.store.patch("w", {"guide": {"corners": None}})  # Reset perspective
+        self.assertNotIn("corners", plane["guide"])
+        self.assertEqual(plane["guide"]["file"], "w.png")
+        # Restoring the warped revision brings the corners back; restoring a plain one drops them again.
+        self.assertEqual(self.store.restore("w", warped_rev)["guide"]["corners"][2], [195, 160])
+        self.assertNotIn("corners", self.store.restore("w", warped_rev + 1)["guide"])
+
 
 class TestPlanePattern(unittest.TestCase):
     def test_plane_only_pattern_compiles_but_not_on_a_channel(self):

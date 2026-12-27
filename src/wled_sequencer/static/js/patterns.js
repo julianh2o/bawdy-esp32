@@ -21,7 +21,7 @@
 
 import { LuaFactory } from "https://cdn.jsdelivr.net/npm/wasmoon@1.16.0/+esm";
 import { initOutputSwitch, showOutput } from "./output_switch.js";
-import { initAssistant, askQuick } from "./assistant.js";
+import { initAssistant, askQuick } from "./assistant.js?v=2";
 
 const API = "/engine/api";
 const WASM_URL = "https://cdn.jsdelivr.net/npm/wasmoon@1.16.0/dist/glue.wasm";
@@ -1516,7 +1516,7 @@ function renderBoard(force = false) {
   }
   $("board-rows").replaceChildren(...rows);
   // Every row gets an explicit grid row (--r), so the Send rail can span the whole gutter column and the
-  // button stays sticky in it while the arrows sit underneath. The two tints span the same rows behind everything.
+  // button stays sticky in it while the arrows sit underneath. The two panel frames span the same rows behind everything.
   rows.forEach((r, i) => r.style.setProperty("--r", String(i + 2)));
   $("send-rail").style.gridRow = `1 / span ${rows.length + 1}`;
   $("tint-deck").style.gridRow = `1 / span ${rows.length + 1}`;

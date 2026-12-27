@@ -1,54 +1,41 @@
 /**
- * Planes page (/planes): plane list | canvas + shader drawer | inspector. Uses config.css's variables and controls.
+ * Planes page (/planes): [toolbar + canvas | inspector] on top, the shader tray across the whole width below.
+ * Uses config.css's variables and controls; the page pills come from nav.css.
  */
 
-.planes-page { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+.planes-page { height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
 .planes-page .topbar { position: static; padding: 8px 16px; }
 
 .pl-layout {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr) 290px;
+  grid-template-columns: minmax(0, 1fr) 290px;
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-areas: "stage inspector" "shader shader";
 }
+.pl-stage { grid-area: stage; }
+.pl-inspector { grid-area: inspector; }
+.pl-shader { grid-area: shader; }
 
-/* ---------- plane list ---------- */
+/* ---------- plane picker + new-plane popover (left end of the toolbar) ---------- */
 
-.pl-list {
-  border-right: 1px solid var(--border);
-  background: var(--surface);
-  padding: 12px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+.pl-picker { display: inline-flex; align-items: center; gap: 4px; }
+.pl-picker select { max-width: 160px; padding: 3px 6px; font-weight: 600; }
+.pl-new-wrap { position: relative; display: inline-flex; }
+.pl-new {
+  position: absolute; z-index: 30; top: calc(100% + 6px); left: 0; width: 250px;
+  display: flex; flex-direction: column; gap: 6px; padding: 10px;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
 }
-.pl-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
-.pl-items li button {
-  width: 100%;
-  text-align: left;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text);
-  border-radius: 6px;
-  padding: 6px 8px;
-  cursor: pointer;
-  font: inherit;
-}
-.pl-items li button:hover { background: var(--surface-2); }
-.pl-items li button.on { background: var(--accent-soft); border-color: var(--accent); }
-.pl-items .pl-name { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pl-items .pl-sub { display: block; font-size: 12px; color: var(--muted); }
-.pl-items .pl-sub .warn { color: var(--warn); }
-.pl-items .pl-sub .live { color: var(--ok); }
-.pl-new { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; }
 .pl-new[hidden] { display: none; }
 .pl-new label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
 .pl-new input { width: 100%; }
+.pl-new .row { flex-wrap: nowrap; }
 .pl-new .row label { flex: 1 1 0; min-width: 0; }
-.pl-hint { margin: 0; }
 
-/* ---------- stage: toolbar, canvas, shader ---------- */
+/* ---------- stage: toolbar, canvas ---------- */
 
 .pl-stage { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 
@@ -56,17 +43,19 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
-.pl-toolbar .tb-field { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
-.pl-toolbar .tb-field input[type="number"] { width: 64px; padding: 3px 6px; }
-.pl-toolbar .tb-field select { max-width: 170px; padding: 3px 6px; }
-.pl-toolbar .tb-group { display: inline-flex; gap: 12px; }
+.pl-toolbar .tb-field { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.pl-toolbar .tb-field input[type="number"] { width: 54px; padding: 3px 6px; }
+.pl-toolbar .tb-field select { max-width: 155px; padding: 3px 6px; }
+.pl-toolbar .tb-group { display: inline-flex; gap: 10px; }
 .pl-toolbar .tb-group[hidden] { display: none; }
-.switch.small { font-size: 12px; color: var(--muted); }
+.pl-toolbar .tb-pair { display: inline-flex; gap: 2px; }
+.switch.small { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.switch[hidden] { display: none; }
 
 .seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 6px; overflow: hidden; }
 .seg button {
@@ -74,7 +63,7 @@
   border-right: 1px solid var(--border-strong);
   background: var(--surface);
   color: var(--text);
-  padding: 4px 10px;
+  padding: 4px 9px;
   font: inherit;
   font-size: 12px;
   cursor: pointer;
@@ -86,7 +75,9 @@
 .pl-canvas-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; outline: none; }
 .pl-canvas-wrap.tool-led canvas, .pl-canvas-wrap.tool-run canvas { cursor: crosshair; }
 .pl-canvas-wrap.panning canvas { cursor: grabbing; }
-.pl-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); }
+.pl-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text); padding: 20px; text-align: center; }
+.pl-empty > div { max-width: 360px; }
+.pl-empty p { margin: 0 0 6px; }
 .pl-empty[hidden] { display: none; }
 .pl-readout:empty { display: none; }
 .pl-readout {
@@ -100,26 +91,58 @@
   pointer-events: none;
 }
 
-.pl-shader { border-top: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; }
+/* ---------- shader tray (full width) ---------- */
+
+.pl-shader { border-top: 1px solid var(--border); background: var(--surface); display: flex; flex-direction: column; min-width: 0; }
 .pl-shader-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 6px 10px; }
 .pl-shader-head select { padding: 3px 6px; }
+.pl-send { display: inline-flex; align-items: center; gap: 8px; flex: none; margin-left: auto; }
 .linklike { border: 0; background: none; padding: 0; color: inherit; cursor: pointer; font: inherit; }
 .linklike h2::before { content: "▾ "; color: var(--muted); }
 .pl-shader.collapsed .linklike h2::before { content: "▸ "; }
 .pl-shader.collapsed .pl-shader-body { display: none; }
-.pl-shader-body { display: grid; grid-template-columns: minmax(0, 1fr) 240px; height: 230px; border-top: 1px solid var(--border); }
-.pl-editor-col { min-width: 0; display: flex; flex-direction: column; }
+.pl-shader-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 240px auto;
+  height: 250px;
+  border-top: 1px solid var(--border);
+}
+.pl-editor-col { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .pl-editor { flex: 1 1 auto; min-height: 0; }
 .pl-editor .CodeMirror { height: 100%; font-family: var(--mono); font-size: 12px; }
-.pl-error { padding: 4px 8px; background: var(--err-soft); color: var(--err); white-space: pre-wrap; }
+.pl-error { padding: 4px 8px; background: var(--err-soft); color: var(--err); white-space: pre-wrap; max-height: 64px; overflow-y: auto; }
 .pl-error[hidden] { display: none; }
 .CodeMirror .error-line { background: var(--err-soft); }
+
+/* the AI prompt under the editor */
+.pl-ai { display: flex; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); }
+.pl-ai[hidden] { display: none; }
+.pl-ai input {
+  flex: 1; min-width: 0; padding: 4px 8px; font: inherit; font-size: 13px;
+  border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); color: var(--text);
+}
+.pl-ai-status { padding: 0 8px 6px; color: var(--muted); }
+.pl-ai-status[hidden] { display: none; }
+.pl-ai-status.err { color: var(--err); white-space: pre-wrap; }
+
 .pl-params { border-left: 1px solid var(--border); padding: 8px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
 .pl-params label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
 .pl-params .prow { display: flex; align-items: center; gap: 6px; }
 .pl-params input[type="range"] { flex: 1; min-width: 0; accent-color: var(--accent); }
 .pl-params input[type="number"] { width: 64px; }
 .pl-params input[type="color"] { width: 48px; height: 24px; padding: 0 2px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--surface); }
+
+/* the square: plane() on every pixel of a square grid */
+.pl-square {
+  border-left: 1px solid var(--border); padding: 8px; min-height: 0;
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+}
+#plane-square {
+  flex: 1 1 auto; min-height: 0; height: 100%; aspect-ratio: 1; width: auto;
+  border-radius: 6px; background: #07080a; image-rendering: pixelated; display: block;
+}
+#square-info { white-space: nowrap; font-variant-numeric: tabular-nums; }
+
 #test-status.live { background: var(--ok-soft); color: var(--ok); }
 #test-status.err { background: var(--err-soft); color: var(--err); }
 
@@ -130,6 +153,7 @@
   background: var(--surface);
   padding: 12px;
   overflow-y: auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -156,21 +180,30 @@
 .pl-inspector .hint { color: var(--muted); font-size: 12px; margin: 0; }
 .pl-inspector .kbd { font-family: var(--mono); font-size: 11px; padding: 0 4px; border: 1px solid var(--border-strong); border-radius: 3px; }
 
-/* ---------- narrow screens: list on top, inspector under the canvas ---------- */
-
-@media (max-width: 900px) {
-  .planes-page { height: auto; overflow: visible; }
-  .pl-layout { grid-template-columns: minmax(0, 1fr); }
-  .pl-list { border-right: 0; border-bottom: 1px solid var(--border); max-height: 220px; }
-  .pl-canvas-wrap { height: 55vh; flex: none; }
-  .pl-inspector { border-left: 0; border-top: 1px solid var(--border); }
-  .pl-shader-body { grid-template-columns: minmax(0, 1fr); height: auto; }
-  .pl-editor { height: 220px; }
-  .pl-params { border-left: 0; border-top: 1px solid var(--border); }
-}
-
 /* bezier / fixed-spacing editing */
 .pl-inspector .seg-small button { padding: 3px 10px; font-size: 12px; }
 .pl-inspector .pt.on .idx { color: var(--accent); font-weight: 600; }
 .pl-inspector .pt.on input { border-color: var(--accent); }
 .pl-shader-lib { display: inline-flex; gap: 4px; }
+
+/* ---------- narrow screens: canvas, then the tray under it, then the inspector ---------- */
+
+@media (max-width: 900px) {
+  .planes-page { height: auto; overflow: visible; }
+  .pl-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; grid-template-areas: "stage" "shader" "inspector"; }
+  .pl-canvas-wrap { height: 55vh; flex: none; }
+  .pl-inspector { border-left: 0; border-top: 1px solid var(--border); }
+  .pl-shader-body { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); height: auto; }
+  .pl-editor-col { grid-column: 1 / -1; }
+  .pl-editor { height: 220px; flex: none; }
+  .pl-params { border-left: 0; border-top: 1px solid var(--border); }
+  .pl-square { border-top: 1px solid var(--border); }
+  #plane-square { width: 100%; height: auto; max-width: 220px; flex: none; }
+  .pl-picker select { max-width: 150px; }
+  .pl-new { width: min(250px, calc(100vw - 24px)); }
+  .pl-shader-lib { flex: 1 1 100%; min-width: 0; }
+  .pl-shader-lib select { flex: 1 1 auto; min-width: 0; }
+}
+@media (max-width: 600px) {
+  #save-status { display: none; }  /* phones: the pills need the room */
+}

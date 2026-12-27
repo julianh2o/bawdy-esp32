@@ -1,7 +1,8 @@
 /**
  * Planes editor (/planes): lay LEDs out on flat 2D planes over a guide photo, then try 2D Lua shaders on them.
  *
- *  - Left: the planes. Centre: the canvas (tools: select, LED, run, guide) and the shader drawer. Right: inspector.
+ *  - Top: the plane picker + tools, the canvas (tools: select, LED, run, guide) and the inspector. Below, across the
+ *    whole width: the shader tray (editor + AI prompt | params | the square preview).
  *  - Every edit is saved to lightd (PATCH /planes/<id> with the plane's rev) shortly after it's made; a 409 means
  *    someone else (often Iris, through the API) changed the plane, so it reloads. The page polls the rev, so API
  *    edits show up live.
@@ -16,6 +17,7 @@ import {
   insertPoint, itemPath, itemPoints, nearestRunSegment, nearestSegment, nextIndex, pathLength, resolveItems, ropeDrag,
   rotate, runLength, scale, setHandle, setPathLength, smoothHandles, snapTo, stretchXY, toFixedSpacing, translate,
 } from "./plane-geom.js?v=6";
+import { initAssistant, askQuick } from "./assistant.js?v=2";
 
 const API = "/engine/api";
 const WASM_URL = "https://cdn.jsdelivr.net/npm/wasmoon@1.16.0/dist/glue.wasm";
@@ -189,15 +191,16 @@ async function loadPlanes() {
 }
 
 function renderPlaneList() {
-  const ul = $("plane-list");
-  ul.innerHTML = S.planes.map((p) => {
-    const sub = [`${fmt(p.width, 0)}×${fmt(p.height, 0)} cm`, `${p.leds} LEDs`];
-    if (p.warnings) sub.push(`<span class="warn">${p.warnings} warning${p.warnings > 1 ? "s" : ""}</span>`);
-    if (p.testing) sub.push(`<span class="live">on lights</span>`);
-    if (p.playing) sub.push(`<span class="live" title="A plane pattern plays on this plane (Interface → Planes)">▶ ${esc(p.playing)}</span>`);
-    return `<li><button type="button" data-plane="${esc(p.id)}" class="${S.plane?.id === p.id ? "on" : ""}">
-      <span class="pl-name">${esc(p.name)}</span><span class="pl-sub">${sub.join(" · ")}</span></button></li>`;
-  }).join("");
+  const sel = $("plane-select");
+  sel.innerHTML = S.planes.map((p) => {
+    const sub = [`${p.leds} LEDs`];
+    if (p.warnings) sub.push(`${p.warnings} warning${p.warnings > 1 ? "s" : ""}`);
+    if (p.testing) sub.push("on lights");
+    if (p.playing) sub.push(`▶ ${p.playing}`);
+    return `<option value="${esc(p.id)}" title="${esc(`${fmt(p.width, 0)}×${fmt(p.height, 0)} cm`)}">${esc(p.name)} · ${esc(sub.join(" · "))}</option>`;
+  }).join("") || `<option value="">No planes yet</option>`;
+  sel.disabled = !S.planes.length;
+  if (S.plane) sel.value = S.plane.id;
   $("empty-state").hidden = S.planes.length > 0;
 }
 
@@ -300,12 +303,19 @@ function commit() {
   scheduleSave();
 }
 
+/** Put a snapshot's guide placement back (the photo itself, its file and version, stay the current ones). */
+function restoreGuide(snapGuide) {
+  if (!snapGuide || !S.guide) return;
+  const { corners, ...rest } = S.guide;
+  S.guide = { ...rest, ...clone(snapGuide), file: S.guide.file, version: S.guide.version };
+}
+
 function undo() {
   if (!S.undo.length) return;
   S.redo.push(snapshot());
   const snap = S.undo.pop();
   S.items = snap.items;
-  if (snap.guide && S.guide) S.guide = { ...S.guide, ...snap.guide, file: S.guide.file, version: S.guide.version };
+  restoreGuide(snap.guide);
   commit();
 }
 
@@ -314,7 +324,7 @@ function redo() {
   S.undo.push(snapshot());
   const snap = S.redo.pop();
   S.items = snap.items;
-  if (snap.guide && S.guide) S.guide = { ...S.guide, ...snap.guide, file: S.guide.file, version: S.guide.version };
+  restoreGuide(snap.guide);
   commit();
 }
 
@@ -334,7 +344,7 @@ async function save() {
   const body = { items: S.items, rev: S.plane.rev };
   if (S.guide && S.plane.guide) {
     const { x, y, width, rotation, opacity, locked, visible } = S.guide;
-    body.guide = { x, y, width, rotation, opacity, locked, visible };
+    body.guide = { x, y, width, rotation, opacity, locked, visible, corners: S.guide.corners || null };
   }
   try {
     const plane = await api("PATCH", `/planes/${encodeURIComponent(S.plane.id)}`, body);
@@ -478,15 +488,29 @@ function drawNow() {
   // guide photo
   const g = S.guide;
   if (g && S.guideImg && g.visible !== false) {
-    const gw = g.width, gh = g.width * (g.aspect || S.guideImg.naturalHeight / S.guideImg.naturalWidth);
-    const [cx, cy] = toScreen(g.x + gw / 2, g.y + gh / 2);
-    ctx.save();
-    ctx.globalAlpha = g.opacity ?? 0.6;
-    ctx.translate(cx, cy);
-    ctx.rotate(((g.rotation || 0) * Math.PI) / 180);
-    ctx.drawImage(S.guideImg, (-gw / 2) * k, (-gh / 2) * k, gw * k, gh * k);
-    ctx.restore();
+    if (g.corners) {
+      drawWarpedGuide(S.guideImg, g.corners.map(([x, y]) => toScreen(x, y)), g.opacity ?? 0.6);
+    } else {
+      const gw = g.width, gh = g.width * (g.aspect || S.guideImg.naturalHeight / S.guideImg.naturalWidth);
+      const [cx, cy] = toScreen(g.x + gw / 2, g.y + gh / 2);
+      ctx.save();
+      ctx.globalAlpha = g.opacity ?? 0.6;
+      ctx.translate(cx, cy);
+      ctx.rotate(((g.rotation || 0) * Math.PI) / 180);
+      ctx.drawImage(S.guideImg, (-gw / 2) * k, (-gh / 2) * k, gw * k, gh * k);
+      ctx.restore();
+    }
   }
+
+  // dim everything outside the plane, so its edge reads clearly over the photo
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, W, H);
+  ctx.rect(px, py, pw, ph);
+  ctx.fillStyle = css("--surface-2");
+  ctx.globalAlpha = 0.72;
+  ctx.fill("evenodd");
+  ctx.restore();
 
   // grid
   const grid = Number($("grid-size").value) || 0;
@@ -690,8 +714,15 @@ function drawHandles(h) {
   ctx.arc(...h.rotate, 5, 0, Math.PI * 2);
   ctx.fill();
   ctx.stroke();
-  ctx.fillRect(h.scale[0] - 5, h.scale[1] - 5, 10, 10);
-  ctx.strokeRect(h.scale[0] - 5, h.scale[1] - 5, 10, 10);
+  if (h.scale) {
+    ctx.fillRect(h.scale[0] - 5, h.scale[1] - 5, 10, 10);
+    ctx.strokeRect(h.scale[0] - 5, h.scale[1] - 5, 10, 10);
+  }
+  for (const [x, y] of h.corners || []) { // guide corners: a bit bigger, they're dragged a lot (and by fingers)
+    const r = coarse?.matches ? 8 : 6;
+    ctx.fillRect(x - r, y - r, 2 * r, 2 * r);
+    ctx.strokeRect(x - r, y - r, 2 * r, 2 * r);
+  }
   for (const [, [x, y]] of Object.entries(h.edges || {})) {
     ctx.fillRect(x - 4, y - 4, 8, 8);
     ctx.strokeRect(x - 4, y - 4, 8, 8);
@@ -749,17 +780,129 @@ function guideCorners(g) {
   return { cx, cy, corners: [[g.x, g.y], [g.x + gw, g.y], [g.x + gw, g.y + gh], [g.x, g.y + gh]].map(rot), rot, gh };
 }
 
-function guideHandles() {
-  if (S.tool !== "guide" || !S.guide || S.guide.locked) return null;
-  const { cx, cy, corners, rot, gh } = guideCorners(S.guide);
-  const box = corners.map(([x, y]) => toScreen(x, y));
-  const topMid = toScreen(...rot([cx, S.guide.y]));
-  const above = rot([cx, S.guide.y - 22 / S.view.scale]);
-  return { kind: "guide", box, topMid, rotate: toScreen(...above), scale: box[2], center: toScreen(cx, cy),
-           worldCenter: [cx, cy], gh };
+/** Where the photo's TL, TR, BR, BL corners land on the plane (cm): the perspective corners when set, else the
+ *  rotated rectangle from x, y, width, rotation. */
+function guideQuad(g) {
+  return g.corners ? g.corners.map((p) => [...p]) : guideCorners(g).corners;
 }
 
-S.debug = { selectionHandles, guideHandles, handleKnobs, toScreen, toWorld }; // used by the browser tests
+const centroid = (q) => [q.reduce((s, p) => s + p[0], 0) / q.length, q.reduce((s, p) => s + p[1], 0) / q.length];
+
+/** Screen-space handles for the Guide tool: the photo's outline, a knob on every corner (drag: skew that corner,
+ *  Shift-drag: scale about the opposite one) and a round rotate knob off the top edge. */
+function guideHandles() {
+  if (S.tool !== "guide" || !S.guide || S.guide.locked) return null;
+  const quad = guideQuad(S.guide);
+  const box = quad.map(([x, y]) => toScreen(x, y));
+  const c = toScreen(...centroid(quad));
+  const topMid = [(box[0][0] + box[1][0]) / 2, (box[0][1] + box[1][1]) / 2];
+  let nx = topMid[0] - c[0], ny = topMid[1] - c[1];
+  const len = Math.hypot(nx, ny) || 1;
+  nx /= len; ny /= len;
+  return { kind: "guide", box, topMid, rotate: [topMid[0] + nx * 22, topMid[1] + ny * 22], corners: box, center: c,
+           worldCenter: centroid(quad), quad };
+}
+
+/** Knob hit radius: bigger for fingers. */
+const coarse = window.matchMedia?.("(pointer: coarse)");
+const knobR = () => (coarse?.matches ? 16 : 8);
+
+/** A projective map from the unit square ((0,0) TL, (1,0) TR, (1,1) BR, (0,1) BL) onto a quad (Heckbert). */
+function squareToQuad(q) {
+  const [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = q;
+  const dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3;
+  const dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+  let a, b, d, e, g = 0, h = 0;
+  const den = dx1 * dy2 - dx2 * dy1;
+  if ((Math.abs(dx3) < 1e-9 && Math.abs(dy3) < 1e-9) || Math.abs(den) < 1e-12) { // a parallelogram: affine
+    a = x1 - x0; b = x3 - x0; d = y1 - y0; e = y3 - y0;
+  } else {
+    g = (dx3 * dy2 - dx2 * dy3) / den;
+    h = (dx1 * dy3 - dx3 * dy1) / den;
+    a = x1 - x0 + g * x1; b = x3 - x0 + h * x3;
+    d = y1 - y0 + g * y1; e = y3 - y0 + h * y3;
+  }
+  return (u, v) => {
+    const w = g * u + h * v + 1;
+    return [(a * u + b * v + x0) / w, (d * u + e * v + y0) / w];
+  };
+}
+
+const MESH = 16; // cells per side when drawing the warped photo
+let warpCache = { key: "", canvas: null };
+
+/** A triangle with every edge pushed out by d px (mitred corners, capped at 3d), so neighbouring triangles overlap
+ *  and their anti-aliased clip edges don't let the background show through as seams. */
+function offsetTri(pts, d) {
+  const area = (pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1]) - (pts[1][1] - pts[0][1]) * (pts[2][0] - pts[0][0]);
+  const sgn = area >= 0 ? 1 : -1;
+  const normals = pts.map((p, i) => {
+    const q = pts[(i + 1) % 3], ex = q[0] - p[0], ey = q[1] - p[1], l = Math.hypot(ex, ey) || 1;
+    return [(sgn * ey) / l, (-sgn * ex) / l]; // outward normal of the edge p_i -> p_i+1
+  });
+  return pts.map((p, i) => {
+    const n1 = normals[(i + 2) % 3], n2 = normals[i];
+    let k = d / Math.max(1e-6, 1 + n1[0] * n2[0] + n1[1] * n2[1]);
+    const len = Math.hypot(n1[0] + n2[0], n1[1] + n2[1]) * k;
+    if (len > 3 * d) k *= (3 * d) / len;
+    return [p[0] + (n1[0] + n2[0]) * k, p[1] + (n1[1] + n2[1]) * k];
+  });
+}
+
+/** Draw the guide photo warped onto a screen-space quad: canvas 2D has no projective transforms, so the photo is cut
+ *  into MESH x MESH cells, two triangles each, every one drawn with its own affine transform and a clip pushed out by
+ *  a pixel to hide the seams. Cached on an offscreen canvas until the quad, view or image changes. */
+function drawWarpedGuide(img, quadScreen, alpha) {
+  const dpr = window.devicePixelRatio || 1;
+  const key = `${S.guideKey}|${canvas.width}x${canvas.height}|${quadScreen.map((p) => p.map((v) => v.toFixed(2)).join(",")).join(";")}`;
+  if (warpCache.key !== key) {
+    const off = warpCache.canvas || document.createElement("canvas");
+    off.width = canvas.width;
+    off.height = canvas.height;
+    const o = off.getContext("2d");
+    o.setTransform(1, 0, 0, 1, 0, 0);
+    o.clearRect(0, 0, off.width, off.height);
+    const map = squareToQuad(quadScreen);
+    const iw = img.naturalWidth, ih = img.naturalHeight;
+    const pts = [];
+    for (let j = 0; j <= MESH; j++) for (let i = 0; i <= MESH; i++) pts.push(map(i / MESH, j / MESH));
+    const P = (i, j) => pts[j * (MESH + 1) + i];
+    const cw = iw / MESH, ch = ih / MESH;
+    const tri = (A, B, C, s, ax, ay) => {
+      // affine taking source (s) -> A, s + (ax, 0) -> B, s + (0, ay) -> C
+      const a = (B[0] - A[0]) / ax, b = (B[1] - A[1]) / ax, c = (C[0] - A[0]) / ay, d = (C[1] - A[1]) / ay;
+      if (![a, b, c, d].every(Number.isFinite)) return;
+      o.save();
+      o.setTransform(1, 0, 0, 1, 0, 0);
+      o.beginPath();
+      offsetTri([A, B, C], 1).forEach((p, k) => (k ? o.lineTo(p[0] * dpr, p[1] * dpr) : o.moveTo(p[0] * dpr, p[1] * dpr)));
+      o.closePath();
+      o.clip();
+      o.setTransform(a * dpr, b * dpr, c * dpr, d * dpr, (A[0] - a * s[0] - c * s[1]) * dpr, (A[1] - b * s[0] - d * s[1]) * dpr);
+      // Source rect: the cell plus ~2 screen px of its neighbours, so the grown clip has photo under it everywhere.
+      const px = 2 / Math.max(1e-6, Math.hypot(a, b)), py = 2 / Math.max(1e-6, Math.hypot(c, d));
+      const sx = Math.max(0, Math.min(s[0], s[0] + ax) - px), sy = Math.max(0, Math.min(s[1], s[1] + ay) - py);
+      const sw = Math.min(iw - sx, Math.abs(ax) + 2 * px), sh = Math.min(ih - sy, Math.abs(ay) + 2 * py);
+      o.drawImage(img, sx, sy, sw, sh, sx, sy, sw, sh);
+      o.restore();
+    };
+    for (let j = 0; j < MESH; j++) {
+      for (let i = 0; i < MESH; i++) {
+        const s00 = [i * cw, j * ch], s11 = [(i + 1) * cw, (j + 1) * ch];
+        tri(P(i, j), P(i + 1, j), P(i, j + 1), s00, cw, ch);
+        tri(P(i + 1, j + 1), P(i, j + 1), P(i + 1, j), s11, -cw, -ch);
+      }
+    }
+    warpCache = { key, canvas: off };
+  }
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(warpCache.canvas, 0, 0);
+  ctx.restore();
+}
+
+S.debug = { selectionHandles, guideHandles, handleKnobs, toScreen, toWorld, guideQuad, squareToQuad, warp: () => warpCache }; // used by the browser tests
 
 // ---------- hit testing ----------
 
@@ -957,10 +1100,26 @@ canvas.addEventListener("pointerdown", (e) => {
   if (S.tool === "guide") {
     const h = guideHandles();
     if (!h) return;
-    if (near(pos, h.rotate)) { startTransform("rotate", h, pos, true); return; }
-    if (near(pos, h.scale)) { startTransform("scale", h, pos, true); return; }
+    const r = knobR();
+    if (near(pos, h.rotate, r)) { startTransform("rotate", h, pos, true); return; }
+    // the nearest corner knob within reach
+    let ci = -1, best = r;
+    h.corners.forEach((c, i) => { const d = Math.hypot(pos[0] - c[0], pos[1] - c[1]); if (d <= best) { best = d; ci = i; } });
+    if (ci >= 0) {
+      checkpoint();
+      const quad = h.quad;
+      if (e.shiftKey) { // scale the whole photo about the opposite corner, keeping any warp
+        const anchor = quad[(ci + 2) % 4];
+        S.drag = { type: "guide-cscale", index: ci, anchor, d0: Math.max(1e-6, dist(anchor, world)),
+                   origGuide: clone(S.guide), moved: false };
+      } else { // skew: just this corner moves
+        S.drag = { type: "guide-corner", index: ci, start: world, quad, origGuide: clone(S.guide), moved: false };
+      }
+      return;
+    }
     checkpoint();
-    S.drag = { type: "guide-move", start: world, orig: { x: S.guide.x, y: S.guide.y }, moved: false };
+    S.drag = { type: "guide-move", start: world, orig: { x: S.guide.x, y: S.guide.y },
+               origCorners: S.guide.corners ? clone(S.guide.corners) : null, moved: false };
     return;
   }
 
@@ -1169,6 +1328,9 @@ canvas.addEventListener("pointermove", (e) => {
     if (d.type === "rotate") {
       S.items = d.orig.map((i) => (S.selection.has(i.id) ? rotate(i, d.worldCenter[0], d.worldCenter[1], ang) : i));
       recompute();
+    } else if (d.origGuide.corners) { // a warped photo: turn its four corners about their centroid
+      const [cx, cy] = d.worldCenter, c = Math.cos(ang), s = Math.sin(ang);
+      S.guide.corners = d.origGuide.corners.map(([x, y]) => [r3(cx + (x - cx) * c - (y - cy) * s), r3(cy + (x - cx) * s + (y - cy) * c)]);
     } else {
       S.guide.rotation = r3(((d.origGuide.rotation || 0) + (ang * 180) / Math.PI) % 360);
     }
@@ -1176,19 +1338,39 @@ canvas.addEventListener("pointermove", (e) => {
     draw();
     return;
   }
-  if (d.type === "scale" || d.type === "guide-scale") {
+  if (d.type === "scale") {
     const k = Math.max(0.01, Math.hypot(pos[0] - d.center[0], pos[1] - d.center[1]) / d.d0);
     d.moved = true;
-    if (d.type === "scale") {
-      S.items = d.orig.map((i) => (S.selection.has(i.id) ? scale(i, d.worldCenter[0], d.worldCenter[1], k) : i));
-      recompute();
-    } else {
-      const og = d.origGuide, gh = og.width * (og.aspect || 1);
-      const cx = og.x + og.width / 2, cy = og.y + gh / 2;
-      S.guide.width = r3(og.width * k);
-      S.guide.x = r3(cx - (og.width * k) / 2);
-      S.guide.y = r3(cy - (gh * k) / 2);
+    S.items = d.orig.map((i) => (S.selection.has(i.id) ? scale(i, d.worldCenter[0], d.worldCenter[1], k) : i));
+    recompute();
+    renderInspector();
+    draw();
+    return;
+  }
+  if (d.type === "guide-cscale") { // Shift-drag a corner: scale about the opposite corner
+    const k = Math.max(0.01, dist(d.anchor, world) / d.d0);
+    const [ax, ay] = d.anchor;
+    const og = d.origGuide;
+    d.moved = true;
+    S.guide.width = r3(Math.max(0.1, og.width * k));
+    if (og.corners) {
+      S.guide.corners = og.corners.map(([x, y]) => [r3(ax + (x - ax) * k), r3(ay + (y - ay) * k)]);
+    } else { // the plain rectangle: its centre moves away from the anchor by the same factor
+      const { cx, cy } = guideCorners(og);
+      const nx = ax + (cx - ax) * k, ny = ay + (cy - ay) * k;
+      const gh = og.width * (og.aspect || 1) * k;
+      S.guide.x = r3(nx - S.guide.width / 2);
+      S.guide.y = r3(ny - gh / 2);
     }
+    renderInspector();
+    draw();
+    return;
+  }
+  if (d.type === "guide-corner") { // plain drag on a corner: perspective (the first skew turns the rectangle into corners)
+    const q = d.quad.map((p) => [...p]);
+    q[d.index] = [r3(d.quad[d.index][0] + world[0] - d.start[0]), r3(d.quad[d.index][1] + world[1] - d.start[1])];
+    S.guide.corners = q.map((p) => p.map(r3));
+    d.moved = true;
     renderInspector();
     draw();
     return;
@@ -1197,6 +1379,7 @@ canvas.addEventListener("pointermove", (e) => {
     const [dx, dy] = [world[0] - d.start[0], world[1] - d.start[1]];
     S.guide.x = r3(d.orig.x + dx);
     S.guide.y = r3(d.orig.y + dy);
+    if (d.origCorners) S.guide.corners = d.origCorners.map(([x, y]) => [r3(x + dx), r3(y + dy)]);
     d.moved = true;
     draw();
   }
@@ -1225,7 +1408,7 @@ function endDrag(e) {
     return;
   }
   if (d.type === "draft-handle") { draw(); return; }
-  if (["move", "vertex", "handle", "stretch", "rotate", "scale", "guide-move", "guide-rotate", "guide-scale"].includes(d.type)) {
+  if (["move", "vertex", "handle", "stretch", "rotate", "scale", "guide-move", "guide-rotate", "guide-cscale", "guide-corner"].includes(d.type)) {
     if (d.moved) commit();
     else S.undo.pop(); // a click without a drag isn't an edit
   }
@@ -1454,6 +1637,13 @@ function renderInspector() {
   else if (sel.length > 1) html += multiInspector(sel);
   else html += planeInspector();
   el.innerHTML = html;
+  renderGuideSwitch();
+}
+
+/** The tray's Guide switch mirrors the guide's Visible flag (hidden when the plane has no photo). */
+function renderGuideSwitch() {
+  $("guide-switch").hidden = !S.guide;
+  $("guide-on").checked = !!S.guide && S.guide.visible !== false;
 }
 
 function itemInspector(item) {
@@ -1529,9 +1719,11 @@ function planeInspector() {
       <div class="pair">${field("x", `<input type="number" step="any" data-guide="x" value="${g.x}">`)}${field("y", `<input type="number" step="any" data-guide="y" value="${g.y}">`)}</div>
       <div class="pair">${field("Width", `<input type="number" step="any" min="0.1" data-guide="width" value="${g.width}">`)}${field("Rotate", `<input type="number" step="any" data-guide="rotation" value="${g.rotation || 0}">`)}</div>
       <div class="pair">${field("Locked", `<input type="checkbox" data-guide="locked" ${g.locked ? "checked" : ""}>`)}${field("Visible", `<input type="checkbox" data-guide="visible" ${g.visible !== false ? "checked" : ""}>`)}</div>
-      <p class="hint">${g.pixel_width ? `${g.pixel_width}×${g.pixel_height} px. ` : ""}Use the Guide tool (<span class="kbd">G</span>) to drag, scale and rotate it.</p>
+      <p class="hint">${g.pixel_width ? `${g.pixel_width}×${g.pixel_height} px. ` : ""}Guide tool (<span class="kbd">G</span>): drag a corner to skew it and take the perspective out,
+        <span class="kbd">Shift</span>-drag a corner to scale, drag the photo to move it, the round knob to rotate.${g.corners ? " Perspective is on." : ""}</p>
       <div class="actions"><button type="button" class="btn btn-small" data-act="guide-upload">Replace…</button>
-      <button type="button" class="btn btn-small" data-act="guide-fit">Fit to plane</button>
+      <button type="button" class="btn btn-small" data-act="guide-fit" title="${g.corners ? "Pin the photo's four corners to the plane's corners" : "Photo at 0, 0, as wide as the plane"}">Fit to plane</button>
+      ${g.corners ? `<button type="button" class="btn btn-small" data-act="guide-unwarp" title="Back to the plain rectangle (x, y, width, rotate)">Reset perspective</button>` : ""}
       <button type="button" class="btn btn-small btn-danger" data-act="guide-delete">Remove</button></div>`;
   } else {
     html += `<p class="hint">A photo of the wall to trace over (JPEG, PNG or WebP, under 25 MB).</p>
@@ -1543,7 +1735,8 @@ function planeInspector() {
   html += `<section><h3>History</h3><div class="actions"><button type="button" class="btn btn-small" data-act="history">Revisions…</button></div><div id="history-list"></div></section>`;
   html += `<section><h3>Keys</h3><p class="hint"><span class="kbd">V</span> select · <span class="kbd">L</span> LED · <span class="kbd">P</span> run · <span class="kbd">G</span> guide ·
     <span class="kbd">Space</span>-drag or right-drag to pan · wheel to zoom · <span class="kbd">0</span> fit · arrows nudge 1 cm (<span class="kbd">Shift</span> 10) ·
-    <span class="kbd">Ctrl+D</span> duplicate · <span class="kbd">R</span> reverse · <span class="kbd">H</span> light up · <span class="kbd">Ctrl+Z</span> undo</p></section>`;
+    <span class="kbd">Ctrl+D</span> duplicate · <span class="kbd">R</span> reverse · <span class="kbd">H</span> light up · <span class="kbd">Ctrl+Z</span> undo ·
+    Guide tool: drag a corner to skew, <span class="kbd">Shift</span>-drag a corner to scale</p></section>`;
   html += `<section><div class="actions"><button type="button" class="btn btn-small btn-danger" data-act="plane-delete">Delete plane…</button></div></section>`;
   return html;
 }
@@ -1603,8 +1796,27 @@ $("inspector").addEventListener("change", (e) => {
   if (t.dataset.multi === "target" && t.value) { updateSelection({ target: t.value }); return; }
   if (t.dataset.plane) { savePlaneField(t.dataset.plane, t.type === "number" ? Number(t.value) : t.value.trim()); return; }
   if (t.dataset.guide && S.guide) {
+    const key = t.dataset.guide;
+    const v = t.type === "checkbox" ? t.checked : Number(t.value);
+    if (t.type !== "checkbox" && !Number.isFinite(v)) { renderInspector(); return; }
+    if (key === "width" && !(v >= 0.1)) { renderInspector(); return; }
     checkpoint();
-    S.guide[t.dataset.guide] = t.type === "checkbox" ? t.checked : Number(t.value);
+    const g = S.guide;
+    if (g.corners && ["x", "y", "width", "rotation"].includes(key)) {
+      // A warped photo: the fields move, scale and turn its four corners (x, y about the TL corner's old spot).
+      const [cx, cy] = centroid(g.corners);
+      if (key === "x" || key === "y") {
+        const dx = key === "x" ? v - g.x : 0, dy = key === "y" ? v - g.y : 0;
+        g.corners = g.corners.map(([x, y]) => [r3(x + dx), r3(y + dy)]);
+      } else if (key === "width") {
+        const k = v / (g.width || v);
+        g.corners = g.corners.map(([x, y]) => [r3(cx + (x - cx) * k), r3(cy + (y - cy) * k)]);
+      } else {
+        const a = ((v - (g.rotation || 0)) * Math.PI) / 180, c = Math.cos(a), s = Math.sin(a);
+        g.corners = g.corners.map(([x, y]) => [r3(cx + (x - cx) * c - (y - cy) * s), r3(cy + (x - cx) * s + (y - cy) * c)]);
+      }
+    }
+    g[key] = v;
     commit();
   }
 });
@@ -1667,7 +1879,15 @@ $("inspector").addEventListener("click", async (e) => {
     case "guide-upload": $("guide-file").click(); break;
     case "guide-fit":
       checkpoint();
-      Object.assign(S.guide, { x: 0, y: 0, width: S.plane.width, rotation: 0 });
+      if (S.guide.corners) { // a warped photo: pin its corners to the plane's (the perspective comes out)
+        const { width: W, height: H } = S.plane;
+        S.guide.corners = [[0, 0], [W, 0], [W, H], [0, H]];
+      } else Object.assign(S.guide, { x: 0, y: 0, width: S.plane.width, rotation: 0 });
+      commit();
+      break;
+    case "guide-unwarp":
+      checkpoint();
+      delete S.guide.corners;
       commit();
       break;
     case "guide-delete":
@@ -1764,8 +1984,19 @@ $("guide-file").addEventListener("change", async (e) => {
 
 // ---------- new plane ----------
 
-$("new-plane-btn").addEventListener("click", () => { $("new-plane-form").hidden = false; $("np-name").focus(); });
-$("np-cancel").addEventListener("click", () => { $("new-plane-form").hidden = true; });
+function showNewPlane(open) {
+  $("new-plane-form").hidden = !open;
+  $("new-plane-btn").setAttribute("aria-expanded", String(open));
+  if (open) $("np-name").focus();
+}
+$("new-plane-btn").addEventListener("click", () => showNewPlane($("new-plane-form").hidden));
+$("np-cancel").addEventListener("click", () => showNewPlane(false));
+// The popover closes on Escape or a click anywhere else (while there's a plane to go back to).
+$("new-plane-form").addEventListener("keydown", (e) => { if (e.key === "Escape" && S.planes.length) { e.stopPropagation(); showNewPlane(false); } });
+document.addEventListener("pointerdown", (e) => {
+  if ($("new-plane-form").hidden || !S.planes.length || e.target.closest?.(".pl-new-wrap")) return;
+  showNewPlane(false);
+});
 $("new-plane-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
@@ -1773,7 +2004,7 @@ $("new-plane-form").addEventListener("submit", async (e) => {
       name: $("np-name").value.trim(), width: Number($("np-width").value), height: Number($("np-height").value),
       shader: { source: EXAMPLES["x sweep"], params: {} },
     });
-    $("new-plane-form").hidden = true;
+    showNewPlane(false);
     $("np-name").value = "";
     await loadPlanes();
     openPlane(plane.id);
@@ -1782,9 +2013,9 @@ $("new-plane-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("plane-list").addEventListener("click", (e) => {
-  const b = e.target.closest("[data-plane]");
-  if (b && b.dataset.plane !== S.plane?.id) flushSave().then(() => openPlane(b.dataset.plane));
+$("plane-select").addEventListener("change", (e) => {
+  const id = e.target.value;
+  if (id && id !== S.plane?.id) flushSave().then(() => openPlane(id));
 });
 
 // ---------- toolbar ----------
@@ -1873,7 +2104,7 @@ $("lib-save-btn").addEventListener("click", async () => {
     if (existing && !confirm(`A pattern named ${name} exists. Replace it?`)) return;
     await api("PUT", `/patterns/${encodeURIComponent(name)}`, { source: editor.getValue() });
     shaderFrom = name;
-    banner(`Saved ${name} to the library: it's on the Interface page now, ready for the deck and scenes.`, "ok", 4000);
+    banner(`Saved ${name} to the library: it's on the Lights page now, ready for the deck and scenes.`, "ok", 4000);
     loadLibraryList();
   } catch (err) {
     banner(`Not saved: ${err.message}`);
@@ -1952,6 +2183,39 @@ async function initPreview() {
       end
       return table.concat(out, "|")
     end
+    -- The square: plane() on an N x N grid of cell centres (x, y in 0..1, n = 0), one hex string, row by row.
+    local sq = { n = 0 }
+    function pv_square(n, t)
+      if not env or type(env.plane) ~= "function" then return "" end
+      if sq.n ~= n then
+        sq = { n = n, xs = {}, ys = {} }
+        for j = 0, n - 1 do for i = 0, n - 1 do
+          sq.xs[#sq.xs + 1] = (i + 0.5) / n; sq.ys[#sq.ys + 1] = (j + 0.5) / n
+        end end
+      end
+      local orig = env.plane
+      env.plane = function(x, y, tt, pp, _) return orig(x, y, tt, pp, 0) end
+      p.strip, p.strips, p.width, p.height = 0, 1, W, H
+      local ok, data = RT.render_plane_hex(env, n * n, sq.xs, sq.ys, t, p, false, false)
+      env.plane = orig
+      if not ok then return "!" .. tostring(data) end
+      return data
+    end
+    -- For the AI prompt: "" when the code compiles, has plane() and renders with its default params, else the error.
+    function pv_check(src, t)
+      local e, err = RT.compile(src)
+      if not e then return tostring(err) end
+      if type(e.plane) ~= "function" then return "the code has no plane(x, y, t, p, n) function" end
+      local ok, pp = pcall(RT.params, e, {})
+      if not ok then return "params: " .. tostring(pp) end
+      pp.strip, pp.strips, pp.width, pp.height = 0, 1, W, H
+      local xs, ys = { 0, 0.5, 1, 0.25, 0.9 }, { 0, 0.5, 1, 0.75, 0.1 }
+      for i = 1, 3 do
+        local ok2, data = RT.render_plane_hex(e, #xs, xs, ys, t + i * 7.3, pp, false, false)
+        if not ok2 then return tostring(data) end
+      end
+      return ""
+    end
     function pv_schema()
       if not env then return "{}" end
       local function json(v)
@@ -1974,6 +2238,8 @@ async function initPreview() {
   S.preview.set = lua.global.get("pv_set");
   S.preview.render = lua.global.get("pv_render");
   S.preview.schemaFn = lua.global.get("pv_schema");
+  S.preview.square = lua.global.get("pv_square");
+  S.preview.check = lua.global.get("pv_check");
   S.preview.ready = true;
   pushPreviewCoords();
   compilePreview();
@@ -2072,11 +2338,38 @@ $("shader-params").addEventListener("input", (e) => {
 function hex2(h, i) { return parseInt(h.slice(i, i + 2), 16); }
 
 let lastFrame = 0;
+let lastSquare = 0;
+const SQUARE_N = 64; // the square's grid: SQUARE_N x SQUARE_N samples of plane(), drawn crisp (image-rendering: pixelated)
+let squareImage = null;
+
+/** plane() on every cell of a square, ~8 fps (it's SQUARE_N² calls), with p.width / p.height the plane's real cm. */
+function drawSquare() {
+  if (performance.now() - lastSquare < 125) return;
+  lastSquare = performance.now();
+  const t0 = performance.now();
+  const hex = S.preview.square(SQUARE_N, Date.now() / 1000);
+  if (!hex || hex.startsWith("!")) return;
+  const cv = $("plane-square");
+  const sctx = cv.getContext("2d");
+  if (cv.width !== SQUARE_N) { cv.width = SQUARE_N; cv.height = SQUARE_N; }
+  if (!squareImage) squareImage = sctx.createImageData(SQUARE_N, SQUARE_N);
+  const d = squareImage.data;
+  for (let i = 0; i < SQUARE_N * SQUARE_N; i++) {
+    d[i * 4] = parseInt(hex.substr(i * 6, 2), 16);
+    d[i * 4 + 1] = parseInt(hex.substr(i * 6 + 2, 2), 16);
+    d[i * 4 + 2] = parseInt(hex.substr(i * 6 + 4, 2), 16);
+    d[i * 4 + 3] = 255;
+  }
+  sctx.putImageData(squareImage, 0, 0);
+  $("square-info").textContent = `${fmt(S.plane.width, 0)}×${fmt(S.plane.height, 0)} cm · ${(performance.now() - t0).toFixed(0)} ms`;
+}
+
 function previewLoop(ts) {
   requestAnimationFrame(previewLoop);
   if (!$("preview-on").checked || !S.preview.ok || !S.plane || document.hidden) return;
   if (ts - lastFrame < 33) return;
   lastFrame = ts;
+  if (!$("shader").classList.contains("collapsed")) drawSquare();
   const out = S.preview.render(Date.now() / 1000);
   if (!out) return;
   if (out.startsWith("!")) { S.preview.ok = false; showShaderError(out.slice(1)); draw(); return; }
@@ -2156,6 +2449,12 @@ $("show-unmapped").addEventListener("change", () => {
   if (S.test) api("PATCH", `/planes/${encodeURIComponent(S.plane.id)}/test`, { show_unmapped: $("show-unmapped").checked }).catch((e) => banner(e.message));
 });
 $("preview-on").addEventListener("change", draw);
+$("guide-on").addEventListener("change", (e) => {
+  if (!S.guide) return;
+  checkpoint();
+  S.guide.visible = e.target.checked;
+  commit();
+});
 $("shader-toggle").addEventListener("click", () => {
   const sh = $("shader");
   sh.classList.toggle("collapsed");
@@ -2168,6 +2467,53 @@ $("shader-toggle").addEventListener("click", () => {
 window.addEventListener("pagehide", () => {
   if (S.plane && S.test) fetch(`${API}/planes/${encodeURIComponent(S.plane.id)}/test`, { method: "DELETE", keepalive: true });
 });
+
+// ---------- AI prompt (under the editor) ----------
+
+let aiBusy = false;
+function aiStatus(text, err = false) {
+  const el = $("ai-status");
+  el.hidden = !text;
+  el.textContent = text || "";
+  el.classList.toggle("err", err);
+}
+
+async function sendAi(e) {
+  e?.preventDefault();
+  const text = $("ai-input").value.trim();
+  if (!text || aiBusy || !editor) return;
+  aiBusy = true;
+  $("ai-send").disabled = true;
+  aiStatus("Asking the assistant…");
+  let res;
+  try {
+    res = await askQuick(text, (msg) => aiStatus(msg));
+  } catch (err) {
+    res = { applied: false, error: err.message };
+  }
+  aiBusy = false;
+  $("ai-send").disabled = false;
+  if (res.error) aiStatus(res.error, true);
+  else if (res.applied) {
+    $("ai-input").value = "";
+    aiStatus("Applied ✓ (Ctrl-Z in the editor undoes it)");
+    setTimeout(() => { if (!aiBusy && $("ai-status").textContent.startsWith("Applied")) aiStatus(""); }, 6000);
+  } else aiStatus(res.note || "No working code came back. Try asking differently.", true);
+}
+
+function initAi() {
+  initAssistant({
+    getSource: () => editor?.getValue() ?? "",
+    getName: () => shaderFrom || S.plane?.name || "",
+    // Replace the shader right away; setValue is one undo step in CodeMirror, so Ctrl-Z there undoes it.
+    apply: (code) => { editor.setValue(code); },
+    applyAsNew: (code) => { editor.setValue(code); return true; },
+    // "" if the code compiles, has plane() and renders, else the error; null while the preview runtime loads.
+    check: (code) => (S.preview.check ? S.preview.check(code, Date.now() / 1000) : null),
+    banner,
+  }, { panel: false }).then((enabled) => { $("ai-form").hidden = !enabled; });
+  $("ai-form").addEventListener("submit", sendAi);
+}
 
 // ---------- start ----------
 
@@ -2184,8 +2530,9 @@ async function main() {
   const want = decodeURIComponent(location.hash.slice(1));
   const first = S.planes.find((p) => p.id === want) || S.planes[0];
   if (first) await openPlane(first.id);
-  else { renderInspector(); $("new-plane-form").hidden = false; }
+  else { renderInspector(); showNewPlane(true); }
   initPreview().catch((e) => showShaderError(`Preview unavailable: ${e.message}`));
+  initAi();
   loadLibraryList();
   setInterval(poll, POLL_MS);
   setInterval(loadControllers, 30000);

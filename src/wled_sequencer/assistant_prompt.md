@@ -89,6 +89,36 @@ Give params readable `label`s and sensible defaults so the pattern looks good un
 - A color param is a table: `p.color.r`, not `p.color[1]` and not the `"#rrggbb"` string.
 - `pixel` must always return numbers, on every code path.
 
+## Plane patterns (2D, by position)
+
+Some walls are mapped as **planes**: every LED on them has an x, y position. A plane pattern defines
+`plane(x, y, t, p, n)` instead of `pixel(n, t, p)` (it may define both; then `pixel` plays on plain strips).
+
+```lua
+-- Rings growing from the centre, in real cm so they stay round on a wide plane
+params = {
+  speed = { type = "number", default = 40, min = 0, max = 200, label = "cm per second" },
+  gap = { type = "number", default = 60, min = 5, max = 300, label = "Ring gap (cm)" },
+}
+
+function plane(x, y, t, p, n)
+  local dx, dy = (x - 0.5) * p.width, (y - 0.5) * p.height
+  local r = math.sqrt(dx * dx + dy * dy)
+  local k = 0.5 + 0.5 * math.cos((r - t * p.speed) / p.gap * 6.283)
+  return hsv(r / p.gap * 0.1, 0.8, k * k)
+end
+```
+
+- `x`, `y`: the LED's position on the plane, `0..1` each, origin top-left, **y grows downward**.
+- `t`, `p`: as in `pixel`. `n`: the LED's index on its own strip (`0 .. COUNT - 1`); most plane patterns ignore it.
+- `p.width` / `p.height`: the plane's real size in cm. Planes are often very wide and short (a 1800 x 460 cm wall),
+  so `x` and `y` are stretched differently: multiply by `p.width` / `p.height` to work in cm whenever angles,
+  circles or speeds should look true. These two names are **reserved**: never name a param `width` or `height`
+  (use `size`, `span`, `band`…), the plane overwrites them.
+- Return `r, g, b` (0..1) like `pixel`. The same helpers, params and rules apply; keep `plane` as cheap as `pixel`.
+- When the editor's code defines `plane(`, it is a plane pattern: change it as a plane pattern and keep `plane()`.
+  Never turn it into `pixel()`.
+
 ## Examples from the built-in library
 
 ```lua
