@@ -12,9 +12,10 @@
 
 import { LuaFactory } from "https://cdn.jsdelivr.net/npm/wasmoon@1.16.0/+esm";
 import {
-  DEFAULT_SPACING, bounds, dist, expandItem, explode, fitCount, itemPoints, nearestSegment, nextIndex, pathLength,
-  resolveItems, rotate, scale, snapTo, translate, distToSegment,
-} from "./plane-geom.js";
+  DEFAULT_SPACING, bounds, clampDraft, clearHandles, dist, expandItem, explode, fitCount, fixedLength, flatten,
+  insertPoint, itemPath, itemPoints, nearestRunSegment, nearestSegment, nextIndex, pathLength, resolveItems, ropeDrag,
+  rotate, runLength, scale, setHandle, setPathLength, smoothHandles, snapTo, stretchXY, toFixedSpacing, translate,
+} from "./plane-geom.js?v=6";
 
 const API = "/engine/api";
 const WASM_URL = "https://cdn.jsdelivr.net/npm/wasmoon@1.16.0/dist/glue.wasm";
@@ -93,6 +94,8 @@ const S = {
   saveTimer: null,
   drag: null,
   runDraft: null, // points of the run being drawn
+  runDraftH: null, // their bezier handles (null per point without)
+  vertex: null, // {id, index}: the run point picked in vertex edit (its handles show)
   hover: null,
   cursor: null, // world [x, y] under the pointer
   guideImg: null,
@@ -516,7 +519,7 @@ function drawNow() {
     const { leds } = expandItem(item);
     if (item.kind === "run") {
       ctx.beginPath();
-      item.points.forEach(([x, y], i) => { const [sx, sy] = toScreen(x, y); i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+      traceRun(item.points, item.handles);
       ctx.strokeStyle = color;
       ctx.globalAlpha = selected || hovered ? 0.9 : 0.45;
       ctx.lineWidth = selected ? 3 : hovered ? 2.5 : 1.5;
@@ -559,13 +562,28 @@ function drawNow() {
       ctx.stroke();
     }
     if (item.kind === "run" && selected && S.selection.size === 1 && S.tool === "select") {
-      for (const [x, y] of item.points) {
+      item.points.forEach(([x, y], i) => {
         const [sx, sy] = toScreen(x, y);
-        ctx.fillStyle = css("--surface");
+        const picked = S.vertex?.id === item.id && S.vertex.index === i;
+        ctx.fillStyle = picked ? css("--accent") : css("--surface");
         ctx.strokeStyle = css("--accent");
         ctx.lineWidth = 1.5;
-        ctx.fillRect(sx - 4, sy - 4, 8, 8);
-        ctx.strokeRect(sx - 4, sy - 4, 8, 8);
+        const curved = item.handles?.[i];
+        if (curved) { ctx.beginPath(); ctx.arc(sx, sy, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+        else { ctx.fillRect(sx - 4, sy - 4, 8, 8); ctx.strokeRect(sx - 4, sy - 4, 8, 8); }
+      });
+      for (const h of handleKnobs(item)) {
+        ctx.strokeStyle = css("--accent");
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(...h.from);
+        ctx.lineTo(...h.at);
+        ctx.stroke();
+        ctx.fillStyle = css("--surface");
+        ctx.beginPath();
+        ctx.arc(...h.at, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
       }
     }
   }
@@ -578,15 +596,27 @@ function drawNow() {
 
   // run being drawn
   if (S.runDraft && S.runDraft.length) {
-    const pts = [...S.runDraft, ...(S.cursor ? [snapPoint(S.cursor)] : [])];
+    const { points: pts, handles: hs } = draftShape();
     ctx.beginPath();
-    pts.forEach(([x, y], i) => { const [sx, sy] = toScreen(x, y); i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy); });
+    traceRun(pts, hs);
     ctx.strokeStyle = css("--accent");
     ctx.setLineDash([5, 4]);
     ctx.lineWidth = 2;
     ctx.stroke();
     ctx.setLineDash([]);
-    const draftRun = draftItem(pts);
+    (S.runDraftH || []).forEach((h, i) => {
+      if (!h) return;
+      const p = S.runDraft[i];
+      for (const v of [h.in, h.out]) {
+        if (!v) continue;
+        const a = toScreen(...p), b = toScreen(p[0] + v[0], p[1] + v[1]);
+        ctx.strokeStyle = css("--accent");
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...b); ctx.stroke();
+        ctx.beginPath(); ctx.arc(...b, 3, 0, Math.PI * 2); ctx.stroke();
+      }
+    });
+    const draftRun = draftItem(pts, hs);
     if (draftRun) {
       ctx.fillStyle = targetColor(S.activeTarget);
       for (const led of expandItem(draftRun).leds) {
@@ -608,6 +638,20 @@ function drawNow() {
     ctx.fillRect(Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay));
     ctx.strokeRect(Math.min(ax, bx) + 0.5, Math.min(ay, by) + 0.5, Math.abs(bx - ax), Math.abs(by - ay));
   }
+}
+
+/** Add a run's line to the current canvas path: straight segments as lines, curves as real beziers. */
+function traceRun(points, handles) {
+  points.forEach(([x, y], i) => {
+    const [sx, sy] = toScreen(x, y);
+    if (!i) { ctx.moveTo(sx, sy); return; }
+    const ho = handles?.[i - 1]?.out, hi = handles?.[i]?.in;
+    if (ho || hi) {
+      const a = points[i - 1];
+      const c1 = toScreen(a[0] + (ho?.[0] || 0), a[1] + (ho?.[1] || 0)), c2 = toScreen(x + (hi?.[0] || 0), y + (hi?.[1] || 0));
+      ctx.bezierCurveTo(...c1, ...c2, sx, sy);
+    } else ctx.lineTo(sx, sy);
+  });
 }
 
 function drawArrow([ax, ay], [bx, by], color) {
@@ -647,10 +691,15 @@ function drawHandles(h) {
   ctx.stroke();
   ctx.fillRect(h.scale[0] - 5, h.scale[1] - 5, 10, 10);
   ctx.strokeRect(h.scale[0] - 5, h.scale[1] - 5, 10, 10);
+  for (const [, [x, y]] of Object.entries(h.edges || {})) {
+    ctx.fillRect(x - 4, y - 4, 8, 8);
+    ctx.strokeRect(x - 4, y - 4, 8, 8);
+  }
   ctx.restore();
 }
 
-/** Screen-space handles for the selection: dashed box, rotate knob above, scale square bottom-right. */
+/** Screen-space handles for the selection: dashed box, rotate knob above, scale square bottom-right, and a stretch
+ *  handle on the middle of each edge. */
 function selectionHandles() {
   if (S.tool !== "select" || !S.selection.size) return null;
   const sel = S.items.filter((i) => S.selection.has(i.id));
@@ -661,8 +710,34 @@ function selectionHandles() {
   const [x0, y0] = toScreen(b.x0, b.y0), [x1, y1] = toScreen(b.x1, b.y1);
   const box = [[x0 - pad, y0 - pad], [x1 + pad, y0 - pad], [x1 + pad, y1 + pad], [x0 - pad, y1 + pad]];
   const topMid = [(x0 + x1) / 2, y0 - pad];
-  return { kind: "selection", box, topMid, rotate: [topMid[0], topMid[1] - 22], scale: [x1 + pad, y1 + pad],
-           center: toScreen(b.cx, b.cy), worldCenter: [b.cx, b.cy] };
+  const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+  const edges = {};
+  if (b.x1 - b.x0 > 1e-6) { edges.left = [x0 - pad, my]; edges.right = [x1 + pad, my]; }
+  if (b.y1 - b.y0 > 1e-6) { edges.top = [mx, y0 - pad]; edges.bottom = [mx, y1 + pad]; }
+  return { kind: "selection", box, topMid, rotate: [topMid[0], topMid[1] - 22], scale: [x1 + pad, y1 + pad], edges,
+           center: toScreen(b.cx, b.cy), worldCenter: [b.cx, b.cy], worldBounds: b };
+}
+
+/** The bezier handle knobs to show for the picked run point (and its neighbours' handles facing it). */
+function handleKnobs(item) {
+  if (!S.vertex || S.vertex.id !== item.id || item.kind !== "run") return [];
+  const out = [];
+  const i = S.vertex.index;
+  for (const [j, side] of [[i, "in"], [i, "out"], [i - 1, "out"], [i + 1, "in"]]) {
+    const p = item.points[j];
+    const v = item.handles?.[j]?.[side];
+    if (!p || !v || (!v[0] && !v[1])) continue;
+    out.push({ index: j, side, from: toScreen(...p), at: toScreen(p[0] + v[0], p[1] + v[1]) });
+  }
+  return out;
+}
+
+function hitHandle(sx, sy) {
+  if (!S.vertex || S.selection.size !== 1) return null;
+  const item = S.items.find((i) => i.id === S.vertex.id);
+  if (!item || !S.selection.has(item.id)) return null;
+  for (const h of handleKnobs(item)) if (near([sx, sy], h.at, 6)) return { item, index: h.index, side: h.side };
+  return null;
 }
 
 function guideCorners(g) {
@@ -683,7 +758,7 @@ function guideHandles() {
            worldCenter: [cx, cy], gh };
 }
 
-S.debug = { selectionHandles, guideHandles, toScreen, toWorld }; // used by the browser tests
+S.debug = { selectionHandles, guideHandles, handleKnobs, toScreen, toWorld }; // used by the browser tests
 
 // ---------- hit testing ----------
 
@@ -695,7 +770,7 @@ function hitItem(sx, sy) {
     if (item.hidden) continue;
     if (item.kind === "led") {
       if (dist(p, [item.x, item.y]) <= tol) return item;
-    } else if (nearestSegment(item.points, p).d <= tol) {
+    } else if (nearestSegment(itemPath(item), p).d <= tol) {
       return item;
     }
   }
@@ -744,6 +819,7 @@ function snapDelta(dx, dy) {
 function setTool(tool) {
   if (S.runDraft && tool !== "run") finishRun();
   S.tool = tool;
+  if (tool !== "select") S.vertex = null;
   for (const b of $("tools").querySelectorAll("button")) b.classList.toggle("on", b.dataset.tool === tool);
   $("canvas-wrap").className = `pl-canvas-wrap tool-${tool}`;
   $("run-opts").hidden = tool !== "run";
@@ -752,22 +828,54 @@ function setTool(tool) {
   draw();
 }
 
-function draftItem(points) {
-  if (!S.activeTarget || points.length < 2) return null;
+/** Spacing, count and (in fixed mode) the longest path the run being drawn may have. */
+function draftSpec() {
   const layout = $("run-layout").value;
   const spacing = Number($("run-spacing").value) || DEFAULT_SPACING;
-  const length = pathLength(points);
-  const countField = Number($("run-count").value);
-  const count = countField >= 1 ? Math.round(countField) : layout === "fit" ? Math.max(2, fitCount(length, spacing)) : fitCount(length, spacing);
-  return { id: "draft", kind: "run", target: S.activeTarget, start: Math.max(0, Number($("next-index").value) || 0),
-           count, points: points.map((p) => p.map(r3)), layout, spacing: r3(spacing), offset: 0, reverse: false };
+  const start = Math.max(0, Number($("next-index").value) || 0);
+  const countField = Math.round(Number($("run-count").value));
+  const stripLen = S.targets.get(S.activeTarget)?.length;
+  // Fixed spacing: the strip is as long as it is, so the path can't outgrow it: count LEDs (or what's left of the strip).
+  const fixedCount = countField >= 1 ? countField : stripLen ? Math.max(1, stripLen - start) : null;
+  const limit = layout === "spacing" && fixedCount ? (fixedCount - 1) * spacing : Infinity;
+  return { layout, spacing, start, countField, fixedCount, limit };
+}
+
+/** The draft's points and handles, with the cursor as the next point (held back in fixed mode). */
+function draftShape() {
+  const points = [...S.runDraft];
+  const handles = [...(S.runDraftH || S.runDraft.map(() => null))];
+  if (S.cursor && !S.drag) {
+    const { limit } = draftSpec();
+    let c = snapPoint(S.cursor);
+    if (Number.isFinite(limit)) c = clampDraft(points, c, limit, handles);
+    points.push(c);
+    handles.push(null);
+  }
+  return { points, handles: handles.some(Boolean) ? handles : null };
+}
+
+function draftItem(points, handles = null) {
+  if (!S.activeTarget || points.length < 2) return null;
+  const { layout, spacing, start, countField, fixedCount } = draftSpec();
+  const length = pathLength(flatten(points, handles));
+  let count;
+  if (countField >= 1) count = countField;
+  else if (layout === "fit") count = Math.max(2, fitCount(length, spacing));
+  else count = Math.min(fitCount(length, spacing), fixedCount || Infinity);
+  const item = { id: "draft", kind: "run", target: S.activeTarget, start, count, points: points.map((p) => p.map(r3)),
+                 layout, spacing: r3(spacing), offset: 0, reverse: false };
+  if (handles) item.handles = handles.map((h) => (h ? { in: h.in && h.in.map(r3), out: h.out && h.out.map(r3) } : null));
+  return item;
 }
 
 function finishRun() {
   const pts = S.runDraft;
+  const hs = S.runDraftH;
   S.runDraft = null;
+  S.runDraftH = null;
   if (!pts || pts.length < 2) { draw(); return; }
-  const item = draftItem(pts);
+  const item = draftItem(pts, hs && hs.some(Boolean) ? hs : null);
   if (!item) { draw(); return; }
   checkpoint();
   item.id = newId();
@@ -827,13 +935,21 @@ canvas.addEventListener("pointerdown", (e) => {
 
   if (S.tool === "led") { placeLed(snapPoint(world)); return; }
   if (S.tool === "run") {
-    const p = snapPoint(world);
-    if (!S.runDraft) S.runDraft = [p];
+    let p = snapPoint(world);
+    if (!S.runDraft) { S.runDraft = [p]; S.runDraftH = [null]; }
     else {
       const last = S.runDraft.at(-1);
       if (dbl || near(toScreen(...last), toScreen(...p), 4)) { finishRun(); return; }
+      const { limit } = draftSpec();
+      if (Number.isFinite(limit)) {
+        p = clampDraft(S.runDraft, p, limit, S.runDraftH).map(r3);
+        if (near(toScreen(...last), toScreen(...p), 1)) { banner("That's the whole strip: finish the run (Enter or double-click).", "ok", 2500); draw(); return; }
+      }
       S.runDraft.push(p);
+      S.runDraftH.push(null);
     }
+    // Click-drag pulls out bezier handles for this point (Illustrator style).
+    S.drag = { type: "draft-handle", index: S.runDraft.length - 1, start: pos };
     draw();
     return;
   }
@@ -848,33 +964,62 @@ canvas.addEventListener("pointerdown", (e) => {
   }
 
   // select tool
+  const hh = hitHandle(...pos);
+  if (hh) {
+    checkpoint();
+    S.drag = { type: "handle", id: hh.item.id, index: hh.index, side: hh.side, orig: clone(hh.item), moved: false };
+    return;
+  }
   const h = selectionHandles();
   if (h && near(pos, h.rotate)) { startTransform("rotate", h, pos, false); return; }
   if (h && near(pos, h.scale)) { startTransform("scale", h, pos, false); return; }
+  const edge = h && Object.entries(h.edges).find(([, at]) => near(pos, at, 6))?.[0];
+  if (edge) {
+    checkpoint();
+    S.drag = { type: "stretch", edge, bounds: h.worldBounds, orig: clone(S.items), moved: false };
+    return;
+  }
   const v = hitVertex(...pos);
   if (v) {
     if (e.altKey) { // alt-click deletes a point (a run keeps at least 2)
       if (v.item.points.length > 2) {
         checkpoint();
-        v.item.points.splice(v.index, 1);
+        replaceItem(removePoint(v.item, v.index));
+        S.vertex = null;
         commit();
       }
       return;
     }
+    if (dbl) { // double-click a point: drop its handles, or give a corner point smooth ones
+      checkpoint();
+      let next = v.item.handles?.[v.index] ? clearHandles(v.item, v.index) : smoothHandles(v.item, v.index);
+      if (next.layout === "spacing") next = setPathLength(next, fixedLength(next));
+      replaceItem(next);
+      S.vertex = { id: v.item.id, index: v.index };
+      commit();
+      return;
+    }
     checkpoint();
-    S.drag = { type: "vertex", item: v.item, index: v.index, moved: false };
+    S.vertex = { id: v.item.id, index: v.index };
+    S.drag = { type: "vertex", id: v.item.id, index: v.index, orig: clone(v.item), moved: false };
+    renderInspector();
+    draw();
     return;
   }
   const hit = hitItem(...pos);
-  if (hit && dbl && hit.kind === "run") { // double-click a run's line: insert a point there
-    const seg = nearestSegment(hit.points, world);
+  if (hit && dbl && hit.kind === "run") { // double-click a run's line: insert a point there (curves keep their shape)
+    const seg = nearestRunSegment(hit, world);
     checkpoint();
-    hit.points.splice(seg.index + 1, 0, snapPoint(world, { exclude: hit.id }));
+    replaceItem(insertPoint(hit, seg.index, world, snapPoint(world, { exclude: hit.id })));
+    const ins = S.items.find((i) => i.id === hit.id);
+    if (ins.layout === "spacing") replaceItem(setPathLength(ins, fixedLength(ins)));
     S.selection = new Set([hit.id]);
+    S.vertex = { id: hit.id, index: seg.index + 1 };
     commit();
     return;
   }
   if (hit) {
+    if (S.vertex?.id !== hit.id) S.vertex = null;
     if (e.shiftKey) {
       S.selection.has(hit.id) ? S.selection.delete(hit.id) : S.selection.add(hit.id);
       renderInspector();
@@ -888,11 +1033,50 @@ canvas.addEventListener("pointerdown", (e) => {
     draw();
     return;
   }
-  if (!e.shiftKey) S.selection.clear();
+  if (!e.shiftKey) { S.selection.clear(); S.vertex = null; }
   S.drag = { type: "box", a: world, b: world, add: e.shiftKey };
   renderInspector();
   draw();
 });
+
+/** Put a changed copy of an item back in its place (by id). */
+function replaceItem(item) {
+  S.items = S.items.map((i) => (i.id === item.id ? item : i));
+}
+
+/** A run without point i (its handle goes with it); fixed-spacing runs get their length back at the tail. */
+function removePoint(item, i) {
+  const points = item.points.filter((_, j) => j !== i);
+  let out = { ...item, points };
+  if (item.handles) {
+    const handles = item.handles.filter((_, j) => j !== i);
+    out.handles = handles.some(Boolean) ? handles : undefined;
+    if (!out.handles) delete out.handles;
+  }
+  if (out.layout === "spacing") out = setPathLength(out, fixedLength(out));
+  return out;
+}
+
+/** Edge-stretch drag: the dragged edge follows the pointer (snapped to the grid), the opposite edge stays put.
+ *  Shift stretches both axes by the same factor (anchored on the opposite edge's middle). */
+function stretchMove(d, world, uniform) {
+  const b = d.bounds;
+  const horiz = d.edge === "left" || d.edge === "right";
+  const g = $("snap").checked ? Number($("grid-size").value) || 0 : 0;
+  const anchor = { left: b.x1, right: b.x0, top: b.y1, bottom: b.y0 }[d.edge];
+  const size = horiz ? b.x1 - b.x0 : b.y1 - b.y0;
+  const edgeAt = snapTo(horiz ? world[0] : world[1], g);
+  const sign = d.edge === "left" || d.edge === "top" ? -1 : 1;
+  const k = Math.max(0.01, (sign * (edgeAt - anchor)) / size);
+  const kx = horiz || uniform ? k : 1, ky = !horiz || uniform ? k : 1;
+  const at = horiz ? [anchor, uniform ? b.cy : 0] : [uniform ? b.cx : 0, anchor];
+  S.items = d.orig.map((i) => (S.selection.has(i.id) ? stretchXY(i, at, kx, ky) : i));
+  d.moved = true;
+  d.size = [(b.x1 - b.x0) * kx, (b.y1 - b.y0) * ky];
+  recompute();
+  updateReadout(world);
+  draw();
+}
 
 function startTransform(kind, h, pos, guide) {
   checkpoint();
@@ -943,10 +1127,38 @@ canvas.addEventListener("pointermove", (e) => {
     return;
   }
   if (d.type === "vertex") {
-    d.item.points[d.index] = snapPoint(world, { exclude: d.item.id });
+    const to = snapPoint(world, { exclude: d.id });
+    // Fixed spacing: the strip can't stretch, so the point drags its neighbours along like a rope.
+    const next = d.orig.layout === "spacing" ? ropeDrag(d.orig, d.index, to)
+      : { ...d.orig, points: d.orig.points.map((p, i) => (i === d.index ? to : p)) };
+    replaceItem(next);
     d.moved = true;
     recompute();
     draw();
+    return;
+  }
+  if (d.type === "handle") {
+    let next = setHandle(d.orig, d.index, d.side, snapPoint(world, { exclude: d.id }), { corner: e.altKey });
+    if (next.layout === "spacing") next = setPathLength(next, fixedLength(next)); // the tail grows or trims
+    replaceItem(next);
+    d.moved = true;
+    recompute();
+    draw();
+    return;
+  }
+  if (d.type === "draft-handle") {
+    if (!S.runDraft || !near(pos, d.start, 4) || d.pulled) {
+      const p = S.runDraft?.[d.index];
+      if (!p) return;
+      const v = [r3(world[0] - p[0]), r3(world[1] - p[1])];
+      d.pulled = true;
+      S.runDraftH[d.index] = { in: [-v[0], -v[1]], out: v };
+      draw();
+    }
+    return;
+  }
+  if (d.type === "stretch") {
+    stretchMove(d, world, e.shiftKey);
     return;
   }
   if (d.type === "rotate" || d.type === "guide-rotate") {
@@ -1004,14 +1216,15 @@ function endDrag(e) {
       for (const item of S.items) {
         if (item.hidden) continue;
         // Window selection: an item is picked when all of it is inside the box (CAD convention)
-        if (itemPoints(item).every(([x, y]) => x >= x0 && x <= x1 && y >= y0 && y <= y1)) S.selection.add(item.id);
+        if (itemPath(item).every(([x, y]) => x >= x0 && x <= x1 && y >= y0 && y <= y1)) S.selection.add(item.id);
       }
     }
     renderInspector();
     draw();
     return;
   }
-  if (["move", "vertex", "rotate", "scale", "guide-move", "guide-rotate", "guide-scale"].includes(d.type)) {
+  if (d.type === "draft-handle") { draw(); return; }
+  if (["move", "vertex", "handle", "stretch", "rotate", "scale", "guide-move", "guide-rotate", "guide-scale"].includes(d.type)) {
     if (d.moved) commit();
     else S.undo.pop(); // a click without a drag isn't an edit
   }
@@ -1043,10 +1256,16 @@ function updateReadout(world) {
   const el = $("cursor-readout");
   if (!world || !S.plane) { el.textContent = ""; return; }
   let text = `${fmt(world[0])}, ${fmt(world[1])} cm`;
+  if (S.drag?.type === "stretch" && S.drag.size) text += ` · ${fmt(S.drag.size[0])} × ${fmt(S.drag.size[1])} cm`;
   if (S.runDraft?.length) {
-    const pts = [...S.runDraft, snapPoint(world)];
-    const item = draftItem(pts);
-    text += ` · run ${fmt(pathLength(pts))} cm${item ? `, ${item.count} LEDs from #${item.start}` : ""}`;
+    const { points, handles } = draftShape();
+    const item = draftItem(points, handles);
+    const spec = draftSpec();
+    text += ` · run ${fmt(pathLength(flatten(points, handles)))} cm`;
+    if (item && spec.layout === "spacing" && spec.fixedCount) {
+      const placed = Math.min(spec.fixedCount, fitCount(pathLength(flatten(points, handles)), spec.spacing));
+      text += `, ${placed} of ${spec.fixedCount} LEDs placed from #${item.start}`;
+    } else if (item) text += `, ${item.count} LEDs from #${item.start}`;
   }
   el.textContent = text;
 }
@@ -1082,13 +1301,15 @@ document.addEventListener("keydown", (e) => {
   if (mod && key === "v") { e.preventDefault(); paste(); return; }
   if (mod) return;
   if (e.key === "Escape") {
-    if (S.runDraft) { S.runDraft = null; draw(); return; }
+    if (S.runDraft) { S.runDraft = null; S.runDraftH = null; draw(); return; }
+    if (S.vertex) { S.vertex = null; renderInspector(); draw(); return; }
     S.selection.clear(); renderInspector(); draw(); return;
   }
   if (e.key === "Enter" && S.runDraft) { finishRun(); return; }
   if ((e.key === "Backspace" || e.key === "Delete") && S.runDraft) {
     S.runDraft.pop();
-    if (!S.runDraft.length) S.runDraft = null;
+    S.runDraftH?.pop();
+    if (!S.runDraft.length) { S.runDraft = null; S.runDraftH = null; }
     draw();
     return;
   }
@@ -1242,19 +1463,29 @@ function itemInspector(item) {
     html += field("Index", numInput("index", item.index, 'min="0" step="1"'));
     html += `<div class="pair">${field("x", numInput("x", item.x))}${field("y", numInput("y", item.y))}</div>`;
   } else {
-    const len = pathLength(item.points);
+    const len = runLength(item);
+    const fixed = item.layout === "spacing";
     html += `<div class="pair">${field("Start #", numInput("start", item.start, 'min="0" step="1"'))}${field("Count", numInput("count", item.count, 'min="1" step="1"'))}</div>`;
-    html += field("Layout", `<select data-f="layout"><option value="spacing" ${item.layout === "spacing" ? "selected" : ""}>spacing</option><option value="fit" ${item.layout === "fit" ? "selected" : ""}>fit to path</option></select>`);
-    if (item.layout === "spacing") {
-      html += `<div class="pair">${field("Spacing", numInput("spacing", item.spacing, 'min="0.01"'))}${field("Offset", numInput("offset", item.offset || 0, 'min="0"'))}</div>`;
+    html += `<div class="f"><span>Layout</span><div class="seg seg-small" role="group" aria-label="Layout">
+      <button type="button" data-layout="fit" class="${fixed ? "" : "on"}" title="Spread the LEDs evenly over the whole path, however long it is">Fit</button>
+      <button type="button" data-layout="spacing" class="${fixed ? "on" : ""}" title="The strip keeps its LED spacing: the path is exactly as long as the strip, and dragging pulls it like a rope">Fixed spacing</button></div></div>`;
+    if (fixed) {
+      html += `<div class="pair">${field("Spacing (cm)", numInput("spacing", item.spacing, 'min="0.01"'))}${field("Offset", numInput("offset", item.offset || 0, 'min="0"'))}</div>`;
     }
-    html += `<p class="hint">Path ${fmt(len)} cm · LEDs #${item.start}–#${item.start + item.count - 1}${leds.overflow ? ` · <b>${item.count} at ${item.spacing} cm don't fit</b>` : ""}${item.layout === "spacing" ? ` · ${fitCount(len, item.spacing, item.offset || 0)} fit` : ""}</p>`;
+    html += `<p class="hint">Path ${fmt(len)} cm${fixed ? ` (fixed at ${fmt(fixedLength(item))} cm)` : ` · ${fmt(item.count > 1 ? len / (item.count - 1) : 0, 2)} cm apart`} · LEDs #${item.start}–#${item.start + item.count - 1}${leds.overflow ? ` · <b>${item.count} at ${item.spacing} cm don't fit</b>` : ""}</p>`;
     html += field("Reverse", `<input type="checkbox" data-f="reverse" ${item.reverse ? "checked" : ""}>`);
-    html += `<h3>Points</h3><div class="points">` + item.points.map((p, i) => `<div class="pt"><span class="idx">${i}</span>
+    const v = S.vertex?.id === item.id && item.points[S.vertex.index] ? S.vertex.index : null;
+    html += `<h3>Points</h3><div class="points">` + item.points.map((p, i) => `<div class="pt${i === v ? " on" : ""}"><span class="idx" title="${item.handles?.[i] ? "curve point" : "corner"}">${i}${item.handles?.[i] ? "~" : ""}</span>
       <input type="number" step="any" data-pt="${i}" data-axis="0" value="${p[0]}" aria-label="point ${i} x">
       <input type="number" step="any" data-pt="${i}" data-axis="1" value="${p[1]}" aria-label="point ${i} y">
       <button type="button" class="btn btn-ghost btn-small" data-del-pt="${i}" ${item.points.length <= 2 ? "disabled" : ""} title="Remove point">×</button></div>`).join("") + `</div>`;
-    html += `<p class="hint">Drag the squares to move points, double-click the line to add one, <span class="kbd">Alt</span>-click a point to remove it.</p>`;
+    if (v !== null) {
+      html += `<div class="actions"><span class="hint">Point ${v}:</span>
+        <button type="button" class="btn btn-small" data-act="pt-smooth" ${item.handles?.[v] ? "disabled" : ""}>Curve</button>
+        <button type="button" class="btn btn-small" data-act="pt-corner" ${item.handles?.[v] ? "" : "disabled"}>Straight</button></div>`;
+    }
+    html += `<p class="hint">Drag the points to move them${fixed ? " (fixed spacing: like a rope, the strip keeps its length)" : ""}, double-click the line to add one, <span class="kbd">Alt</span>-click a point to remove it.
+      Double-click a point to curve it or straighten it; drag its round handles to bend the line (<span class="kbd">Alt</span>-drag: corner, the other handle stays).</p>`;
   }
   html += field("Label", `<input type="text" data-f="label" value="${esc(item.label || "")}" maxlength="200">`);
   html += field("Hidden", `<input type="checkbox" data-f="hidden" ${item.hidden ? "checked" : ""}>`);
@@ -1271,7 +1502,8 @@ function itemInspector(item) {
 function multiInspector(sel) {
   const leds = sel.reduce((n, i) => n + expandItem(i).leds.length, 0);
   const targets = [...new Set(sel.map((i) => i.target))];
-  return `<section><h3>${sel.length} items</h3><p class="hint">${leds} LEDs on ${targets.length} strip${targets.length > 1 ? "s" : ""}</p>
+  const b = bounds(sel);
+  return `<section><h3>${sel.length} items</h3><p class="hint">${leds} LEDs on ${targets.length} strip${targets.length > 1 ? "s" : ""}${b ? ` · ${fmt(b.x1 - b.x0)} × ${fmt(b.y1 - b.y0)} cm` : ""}</p>
     ${field("Strip", `<select data-multi="target">${targets.length > 1 ? `<option value="">(mixed)</option>` : ""}${targetOptions(targets.length === 1 ? targets[0] : "")}</select>`)}
     <div class="actions">
       <button type="button" class="btn btn-small" data-act="identify">Light them up</button>
@@ -1279,7 +1511,8 @@ function multiInspector(sel) {
       <button type="button" class="btn btn-small" data-act="explode">Explode runs</button>
       <button type="button" class="btn btn-small" data-act="duplicate">Duplicate</button>
       <button type="button" class="btn btn-small btn-danger" data-act="delete">Delete</button></div>
-    <p class="hint">Drag the box to move, the round knob to rotate (<span class="kbd">Shift</span>: 15° steps), the square to scale.</p></section>`;
+    <p class="hint">Drag the box to move, the round knob to rotate (<span class="kbd">Shift</span>: 15° steps), the corner square to scale,
+      an edge square to stretch that way (<span class="kbd">Shift</span>: both ways). Stretching moves fixed-spacing runs but never changes their spacing.</p></section>`;
 }
 
 function planeInspector() {
@@ -1341,6 +1574,15 @@ $("inspector").addEventListener("change", (e) => {
     if (["index", "start", "count"].includes(t.dataset.f)) v = Math.max(t.dataset.f === "count" ? 1 : 0, Math.round(v));
     if (t.dataset.f === "label" && !v) v = undefined;
     if (t.dataset.f === "hidden" && v) S.selection.delete(item.id);
+    if (item.kind === "run" && item.layout === "spacing" && ["count", "spacing", "offset"].includes(t.dataset.f)) {
+      // Fixed spacing: a longer or shorter strip grows or trims the path at its tail.
+      if (t.dataset.f === "spacing" && !(v >= 0.01)) { renderInspector(); return; }
+      checkpoint();
+      const next = { ...item, [t.dataset.f]: v };
+      replaceItem(setPathLength(next, fixedLength(next)));
+      commit();
+      return;
+    }
     updateItem(item.id, { [t.dataset.f]: v });
     if (t.dataset.f === "target") S.activeTarget = v;
     return;
@@ -1349,7 +1591,11 @@ $("inspector").addEventListener("change", (e) => {
     const v = Number(t.value);
     if (!Number.isFinite(v)) { renderInspector(); return; }
     checkpoint();
-    item.points[Number(t.dataset.pt)][Number(t.dataset.axis)] = r3(v);
+    const i = Number(t.dataset.pt);
+    const to = [...item.points[i]];
+    to[Number(t.dataset.axis)] = r3(v);
+    replaceItem(item.layout === "spacing" ? ropeDrag(item, i, to)
+      : { ...item, points: item.points.map((p, j) => (j === i ? to : p)) });
     commit();
     return;
   }
@@ -1377,7 +1623,17 @@ $("inspector").addEventListener("click", async (e) => {
   const delPt = e.target.closest("[data-del-pt]");
   if (delPt) {
     const item = selected()[0];
-    if (item?.points.length > 2) { checkpoint(); item.points.splice(Number(delPt.dataset.delPt), 1); commit(); }
+    if (item?.points.length > 2) { checkpoint(); replaceItem(removePoint(item, Number(delPt.dataset.delPt))); S.vertex = null; commit(); }
+    return;
+  }
+  const lay = e.target.closest("[data-layout]");
+  if (lay) {
+    const item = selected()[0];
+    if (!item || item.kind !== "run" || item.layout === lay.dataset.layout) return;
+    checkpoint();
+    // Fit -> Fixed keeps the current look: today's spacing becomes the strip's spacing.
+    replaceItem(lay.dataset.layout === "spacing" ? toFixedSpacing(item) : { ...item, layout: "fit" });
+    commit();
     return;
   }
   const rev = e.target.closest("[data-restore]");
@@ -1389,7 +1645,18 @@ $("inspector").addEventListener("click", async (e) => {
     case "identify": identify(sel.map((i) => i.id), 5); break;
     case "fill": {
       const it = sel[0];
-      updateItem(it.id, { count: fitCount(pathLength(it.points), it.spacing, it.offset || 0), layout: "spacing" });
+      updateItem(it.id, { count: fitCount(runLength(it), it.spacing, it.offset || 0), layout: "spacing" });
+      break;
+    }
+    case "pt-smooth":
+    case "pt-corner": {
+      const it = sel[0];
+      if (!it || S.vertex?.id !== it.id) break;
+      checkpoint();
+      let next = act === "pt-smooth" ? smoothHandles(it, S.vertex.index) : clearHandles(it, S.vertex.index);
+      if (next.layout === "spacing") next = setPathLength(next, fixedLength(next));
+      replaceItem(next);
+      commit();
       break;
     }
     case "reverse": reverseSelection(); break;

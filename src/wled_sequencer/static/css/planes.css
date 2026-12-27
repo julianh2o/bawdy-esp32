@@ -168,3 +168,9 @@
   .pl-editor { height: 220px; }
   .pl-params { border-left: 0; border-top: 1px solid var(--border); }
 }
+
+/* bezier / fixed-spacing editing */
+.pl-inspector .seg-small button { padding: 3px 10px; font-size: 12px; }
+.pl-inspector .pt.on .idx { color: var(--accent); font-weight: 600; }
+.pl-inspector .pt.on input { border-color: var(--accent); }
+.pl-shader-lib { display: inline-flex; gap: 4px; }

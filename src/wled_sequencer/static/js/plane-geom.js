@@ -422,14 +422,19 @@ export function toFixedSpacing(item) {
   return { ...item, layout: "spacing", offset: 0, spacing: Math.round(Math.max(0.01, spacing) * 10000) / 10000 };
 }
 
-/** While drawing a fixed-length run: the cursor point, held back so the draft is no longer than `limit` cm. */
-export function clampDraft(points, cursor, limit) {
-  const used = pathLength(points);
+/** While drawing a fixed-length run: the cursor point, held back so the draft is no longer than `limit` cm.
+ *  `handles` (optional) are the draft's handles so far: a curve leaving the last point counts by its length. */
+export function clampDraft(points, cursor, limit, handles = null) {
   const last = points[points.length - 1];
-  const left = limit - used;
-  if (left <= 0) return [last[0], last[1]];
-  const d = dist(last, cursor);
-  if (d <= left) return cursor;
+  const hs = handles ? [...handles, null] : null;
+  const total = (c) => pathLength(flatten([...points, c], hs));
+  if (total(cursor) <= limit) return cursor;
+  if (total(last) >= limit) return [last[0], last[1]];
   const dir = unit(last, cursor);
-  return [last[0] + dir[0] * left, last[1] + dir[1] * left];
+  let lo = 0, hi = dist(last, cursor);
+  for (let n = 0; n < 40; n++) {
+    const mid = (lo + hi) / 2;
+    if (total([last[0] + dir[0] * mid, last[1] + dir[1] * mid]) <= limit) lo = mid; else hi = mid;
+  }
+  return [last[0] + dir[0] * lo, last[1] + dir[1] * lo];
 }

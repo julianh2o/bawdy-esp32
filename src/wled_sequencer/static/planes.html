@@ -10,7 +10,7 @@
   <meta name="theme-color" content="#202145">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
   <link rel="stylesheet" href="/css/config.css?v=1">
-  <link rel="stylesheet" href="/css/planes.css?v=4">
+  <link rel="stylesheet" href="/css/planes.css?v=5">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/lua/lua.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
@@ -65,7 +65,7 @@
         <label class="tb-field" title="Index of the next LED or run start on that strip">Next #
           <input id="next-index" type="number" min="0" step="1" value="0"></label>
         <span id="run-opts" class="tb-group" hidden>
-          <label class="tb-field">Layout <select id="run-layout"><option value="spacing">spacing</option><option value="fit">fit</option></select></label>
+          <label class="tb-field">Layout <select id="run-layout"><option value="spacing">fixed spacing</option><option value="fit">fit</option></select></label>
           <label class="tb-field" title="cm between LEDs (60/m = 1.667)">Spacing <input id="run-spacing" type="number" min="0.01" step="any" value="1.667"></label>
           <label class="tb-field" title="Empty: as many as fit the path">Count <input id="run-count" type="number" min="1" step="1" placeholder="auto"></label>
         </span>
@@ -106,6 +106,6 @@
   </main>
 
   <input type="file" id="guide-file" accept="image/jpeg,image/png,image/webp" hidden>
-  <script type="module" src="/js/planes.js?v=5"></script>
+  <script type="module" src="/js/planes.js?v=6"></script>
 </body>
 </html>

@@ -189,7 +189,11 @@ test("fit -> fixed keeps the look; fixedLength; draft clamp", () => {
   assert.equal(f.spacing, 2);
   assert.deepEqual(expandItem(f).leds.map((l) => l.x), expandItem(r).leds.map((l) => l.x));
   assert.equal(fixedLength(f), 10);
-  assert.deepEqual(clampDraft([[0, 0], [10, 0]], [10, 20], 15), [10, 5]);
+  const cl = clampDraft([[0, 0], [10, 0]], [10, 20], 15);
+  close(cl[0], 10, 1e-6, "clamp x"); close(cl[1], 5, 1e-6, "clamp y");
+  const curved = [[0, 0], [10, 0]], hs = [null, { in: null, out: [0, 10] }];
+  const cc = clampDraft(curved, [30, 0], 25, hs);
+  close(pathLength(flatten([...curved, cc], [...hs, null])), 25, 1e-3, "a curve leaving the last point counts");
   assert.deepEqual(clampDraft([[0, 0], [10, 0]], [12, 0], 15), [12, 0]);
   assert.deepEqual(clampDraft([[0, 0], [10, 0]], [12, 0], 9), [10, 0]);
 });
