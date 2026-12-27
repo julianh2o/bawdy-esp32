@@ -207,3 +207,41 @@
 @media (max-width: 600px) {
   #save-status { display: none; }  /* phones: the pills need the room */
 }
+
+/* pixel runs: a column for the LED pinned to each point */
+.pl-inspector .points.with-pins .pt { grid-template-columns: 22px 1fr 1fr 0.8fr 22px; }
+.pl-inspector .points.with-pins .pt input[data-pin]::placeholder { color: var(--muted); font-style: italic; }
+
+/* indicators */
+.pl-inspector .ind-list { display: flex; flex-direction: column; gap: 4px; }
+.pl-inspector .ind-row { display: grid; grid-template-columns: 56px 30px 1fr auto 22px; gap: 4px; align-items: center; }
+.pl-inspector .ind-row input { width: 100%; padding: 2px 4px; min-width: 0; }
+.pl-inspector .ind-row input[type="color"] { height: 22px; padding: 0 1px; }
+.pl-inspector .ind-new { width: 72px; padding: 2px 4px; }
+
+/* right-click menu */
+.pl-menu {
+  position: fixed; z-index: 50; min-width: 210px; max-width: 320px; padding: 4px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border-strong); border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); font-size: 13px; display: flex; flex-direction: column;
+}
+.pl-menu .head { padding: 4px 8px 6px; color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pl-menu .sep { height: 1px; margin: 4px 2px; background: var(--border); }
+.pl-menu > button { text-align: left; padding: 5px 8px; border: 0; border-radius: 5px; background: none; color: inherit; font: inherit; cursor: pointer; white-space: pre; }
+.pl-menu > button:hover:not(:disabled), .pl-menu > button:focus-visible { background: var(--surface-2); outline: none; }
+.pl-menu button:disabled { color: var(--muted); cursor: default; }
+.pl-menu .row { display: flex; align-items: center; gap: 3px; padding: 3px 8px; flex-wrap: wrap; }
+.pl-menu .row > span { color: var(--muted); font-size: 12px; margin-right: 4px; }
+.pl-menu .row button { padding: 2px 7px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
+.pl-menu .row button.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.pl-menu .row input { width: 64px; padding: 2px 4px; font: inherit; font-size: 12px; }
+.pl-menu .row input[type="text"] { width: 130px; }
+.pl-menu .row input[type="color"] { width: 40px; height: 22px; padding: 0 1px; }
+
+/* nudge mode */
+.pl-nudge {
+  position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 5; max-width: calc(100% - 20px);
+  padding: 6px 12px; border-radius: 999px; background: var(--surface); border: 1px solid var(--accent);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3); font-size: 12px; text-align: center;
+}
+.pl-nudge .kbd { font-family: var(--mono); font-size: 11px; padding: 0 4px; border: 1px solid var(--border-strong); border-radius: 3px; }

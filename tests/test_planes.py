@@ -41,10 +41,50 @@ class TestGeometry(unittest.TestCase):
         self.assertEqual([(x, y) for _, x, y in leds], [(0, 0), (4, 0), (8, 0), (10, 2), (10, 6)])
         self.assertFalse(overflow)
 
-    def test_spacing_overflow_clamps_to_last_point(self):
+    def test_spacing_overflow_carries_on_past_the_end(self):
         leds, overflow = expand_item(run_item(layout="spacing", spacing=4, count=4, offset=1))
         self.assertTrue(overflow)
-        self.assertEqual([x for _, x, _ in leds], [1, 5, 9, 10])
+        self.assertEqual([x for _, x, _ in leds], [1, 5, 9, 13])
+        # a negative offset puts the first LEDs before the start, straight back along the first segment
+        leds, overflow = expand_item(run_item(layout="spacing", spacing=4, count=3, offset=-4, points=[[0, 0], [0, 10]]))
+        self.assertTrue(overflow)
+        self.assertEqual([(x, y) for _, x, y in leds], [(0, -4), (0, 0), (0, 4)])
+
+    def test_pixel_pins_place_leds_and_spread_between(self):
+        # LED 1 pinned on the corner: LED 0..1 share the first 10 cm, LEDs 1..5 spread over the next 20
+        item = run_item(layout="pixel", count=6, points=[[0, 0], [10, 0], [10, 20]], pins=[None, 1, None])
+        self.assertEqual(item["pins"], [0, 1, 5])
+        leds, overflow = expand_item(item)
+        self.assertFalse(overflow)
+        self.assertEqual([(x, y) for _, x, y in leds], [(0, 0), (10, 0), (10, 5), (10, 10), (10, 15), (10, 20)])
+        # an unpinned shape point: the LEDs ignore it and spread by length, like fit
+        fit = expand_item(run_item(layout="fit", count=6, points=[[0, 0], [10, 0], [10, 20]]))[0]
+        free = expand_item(run_item(layout="pixel", count=6, points=[[0, 0], [10, 0], [10, 20]]))[0]
+        self.assertEqual(fit, free)
+
+    def test_pins_validation(self):
+        self.assertEqual(run_item(layout="pixel", count=4, points=[[0, 0], [1, 0], [2, 0], [3, 0]])["pins"],
+                         [0, None, None, 3])
+        # pins off the end of a shorter run become shape points; ends always follow count
+        self.assertEqual(run_item(layout="pixel", count=4, points=[[0, 0], [1, 0], [2, 0]], pins=[5, 9, 1])["pins"],
+                         [0, None, 3])
+        self.assertNotIn("pins", run_item(layout="fit", pins=[0, 2]))
+        for bad in ([0], "x", [0, 3, 2, 9], [0, 2, 2, 9], [0, "a", None, 9]):
+            with self.assertRaises(PlaneError, msg=str(bad)):
+                run_item(layout="pixel", count=10, points=[[0, 0], [1, 0], [2, 0], [3, 0]], pins=bad)
+
+    def test_indicators_and_handle_modes_are_kept(self):
+        item = run_item(indicators={"every": 10, "custom": [{"index": 4, "color": "#FF0000", "label": "hook"}]},
+                        handles=[{"in": None, "out": [1, 1], "mode": "symmetric"}, None])
+        self.assertEqual(item["indicators"], {"every": 10, "custom": [{"index": 4, "color": "#ff0000", "label": "hook"}]})
+        self.assertEqual(item["handles"][0]["mode"], "symmetric")
+        self.assertEqual(run_item(indicators={"every": 0, "custom": []})["indicators"], {"every": 0})  # off stays off
+        self.assertNotIn("indicators", run_item(indicators={"custom": []}))
+        for bad in ({"every": -1}, {"custom": [{"index": 1, "color": "red"}]}, {"custom": "x"}, "x"):
+            with self.assertRaises(PlaneError, msg=str(bad)):
+                run_item(indicators=bad)
+        with self.assertRaises(PlaneError):
+            run_item(handles=[{"in": None, "out": [1, 1], "mode": "wobbly"}, None])
 
     def test_reverse_and_start(self):
         leds, _ = expand_item(run_item(start=10, reverse=True))
@@ -337,6 +377,12 @@ class TestOverlays(RunsTest):
         self.loop.step()
         self.assertEqual(payloads(self.tx.sent)[:3], bytes([0, 255, 0]))  # back to the test
 
+    def test_highlight_with_a_color_per_led(self):
+        self.runs.highlight("p", {Target("a", 0): {0: (255, 0, 0), 2: (0, 0, 255)}}, (255, 255, 255), 5)
+        self.loop.step()
+        frame = payloads(self.tx.sent)
+        self.assertEqual(frame[:9], bytes([255, 0, 0, 0, 0, 0, 0, 0, 255]))
+
     def test_overlay_skips_channel_without_length(self):
         import dataclasses
         board = self.registry.get("a").controller
@@ -468,6 +514,13 @@ class TestPlanesApi(PlanesApiTest):
         self.assertEqual((status, res["leds"], res["color"]), (200, 1, "#00ff00"))
         status, res = self.call("POST", "/api/planes/door/highlight", {"leds": [["a/2", 0], ["a/2", 1]], "seconds": 1})
         self.assertEqual(res["leds"], 2)
+        status, res = self.call("POST", "/api/planes/door/highlight",
+                                {"leds": [["a/2", 0, "#ff0000"], ["a/2", 1, "#0000ff"], ["a/2", 2]], "seconds": 1})
+        self.assertEqual((status, res["leds"]), (200, 3))
+        hl = next(o for o in self.runs.overlays() if o.kind == "highlight")
+        self.assertEqual(hl.leds[Target("a", 1)], {0: (255, 0, 0), 1: (0, 0, 255), 2: (255, 255, 255)})
+        for bad in ([["a/2", 0, "red"]], [["a/2"]], [["nope", 0]], ["a/2"]):
+            self.assertEqual(self.call("POST", "/api/planes/door/highlight", {"leds": bad})[0], 400, bad)
         self.assertEqual(self.call("POST", "/api/planes/door/highlight", {"color": "red"})[0], 400)
         self.assertEqual(self.call("POST", "/api/planes/door/highlight", {"seconds": 99})[0], 400)
         self.assertEqual(self.call("DELETE", "/api/planes/door/highlight")[1]["stopped"], True)

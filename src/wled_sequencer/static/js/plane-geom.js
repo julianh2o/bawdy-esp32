@@ -1,6 +1,8 @@
 // Plane geometry for the /planes editor: pure functions, no DOM (tested with node --test tests/js/).
 // Mirrors lightd's planes.py: cm, origin top-left, y down. A run's LEDs follow its path: the polyline through its
 // points, with optional cubic bezier handles per point (flattened to a polyline the same way planes.py does it).
+// Layouts: "spacing" (Path: the curve decides, LEDs a fixed spacing apart, overflow carries on straight off the end),
+// "pixel" (Pixel: points pinned to LEDs, the LEDs between pins spread evenly) and "fit" (pixel with only the ends).
 
 export const DEFAULT_SPACING = 100 / 60; // cm between LEDs on a 60/m strip
 export const FLATTEN_TOLERANCE = 0.5; // cm: how far a flattened curve may stray from the real one
@@ -12,6 +14,23 @@ export function pathLength(points) {
   let total = 0;
   for (let i = 1; i < points.length; i++) total += dist(points[i - 1], points[i]);
   return total;
+}
+
+/** The point `d` cm along a polyline; past either end it carries on straight along the end segment. */
+export function pointAtExt(points, d) {
+  if (points.length >= 2) {
+    if (d < 0) {
+      const a = points[0], b = points[1], seg = dist(a, b);
+      if (seg > 0) return [a[0] + ((b[0] - a[0]) * d) / seg, a[1] + ((b[1] - a[1]) * d) / seg];
+    } else {
+      const total = pathLength(points);
+      if (d > total) {
+        const a = points[points.length - 2], b = points[points.length - 1], seg = dist(a, b);
+        if (seg > 0) return [b[0] + ((b[0] - a[0]) * (d - total)) / seg, b[1] + ((b[1] - a[1]) * (d - total)) / seg];
+      }
+    }
+  }
+  return pointAt(points, d);
 }
 
 /** The point `d` cm along a polyline, clamped to its ends. */
@@ -95,23 +114,68 @@ export function segmentLengths(item) {
 
 export const runLength = (item) => pathLength(itemPath(item));
 
-/** An item's LEDs as [{index, x, y}] plus whether a spacing run is longer than its path. */
+/** How far along the (flattened) path each point of a run sits, in cm. */
+export function knotDistances(item) {
+  const out = [0];
+  for (let i = 0; i + 1 < item.points.length; i++) out.push(out[i] + pathLength(segmentPath(item.points, item.handles, i)));
+  return out;
+}
+
+/** "pixel" and the older "fit" are the same idea: the LEDs decide where they are (fit = only the ends pinned). */
+export const isPixel = (item) => item.kind === "run" && (item.layout === "pixel" || item.layout === "fit");
+
+/** A pixel run's pins, one per point (LED k along the run, or null), ends always LED 0 and count - 1. */
+export function pinsOf(item) {
+  const n = item.points.length;
+  const raw = item.layout === "pixel" && Array.isArray(item.pins) && item.pins.length === n ? item.pins : [];
+  return item.points.map((_, j) => (j === 0 ? 0 : j === n - 1 ? Math.max(0, item.count - 1) : raw[j] ?? null));
+}
+
+/** The (LED, distance) pairs a pixel run's LEDs spread between: its ends plus every pinned point. */
+function pinnedDistances(item, length) {
+  const pins = pinsOf(item), knots = knotDistances(item), last = Math.max(0, item.count - 1);
+  const out = [[0, 0]];
+  pins.forEach((k, j) => { if (k !== null && k > 0 && k < last && j > 0 && j < pins.length - 1) out.push([k, knots[j]]); });
+  out.push([last, length]);
+  return out;
+}
+
+/** How far along its path LED k (0-based along the run, before reverse) of a run sits. */
+export function ledDistance(item, k, length = runLength(item), pinned = null) {
+  if (item.layout === "fit") return item.count > 1 ? (length * k) / (item.count - 1) : 0;
+  if (item.layout === "pixel") {
+    const P = pinned || pinnedDistances(item, length);
+    for (let i = 1; i < P.length; i++) {
+      const [ka, da] = P[i - 1], [kb, db] = P[i];
+      if (k <= kb) return kb === ka ? da : da + ((db - da) * (k - ka)) / (kb - ka);
+    }
+    return P[P.length - 1][1];
+  }
+  return (item.offset || 0) + k * item.spacing;
+}
+
+/** LED index (what patterns see as n) <-> its position k along the run. Same formula both ways. */
+export const indexOfK = (item, k) => item.start + (item.reverse ? item.count - 1 - k : k);
+export const kOfIndex = (item, index) => (item.reverse ? item.start + item.count - 1 - index : index - item.start);
+
+/** An item's LEDs as [{index, k, x, y, off?}] plus whether a spacing run's LEDs don't fit on its path. `off`: the LED
+ *  sits before the start or past the end of the path (a fixed-spacing strip longer than its path). */
 export function expandItem(item) {
-  if (item.kind === "led") return { leds: [{ index: item.index, x: item.x, y: item.y }], overflow: false };
+  if (item.kind === "led") return { leds: [{ index: item.index, k: 0, x: item.x, y: item.y }], overflow: false };
   const { count } = item;
   const points = itemPath(item);
   const length = pathLength(points);
+  const pinned = item.layout === "pixel" ? pinnedDistances(item, length) : null;
   const leds = [];
   let overflow = false;
   for (let k = 0; k < count; k++) {
-    let d;
-    if (item.layout === "fit") d = count > 1 ? (length * k) / (count - 1) : 0;
-    else {
-      d = (item.offset || 0) + k * item.spacing;
-      if (d > length + 1e-6) overflow = true;
-    }
-    const [x, y] = pointAt(points, d);
-    leds.push({ index: item.start + (item.reverse ? count - 1 - k : k), x, y });
+    const d = ledDistance(item, k, length, pinned);
+    const led = { index: indexOfK(item, k), k };
+    if (item.layout === "spacing") {
+      [led.x, led.y] = pointAtExt(points, d);
+      if (d > length + 1e-6 || d < -1e-6) { overflow = true; led.off = true; }
+    } else [led.x, led.y] = pointAt(points, d);
+    leds.push(led);
   }
   return { leds, overflow };
 }
@@ -179,7 +243,7 @@ export function mapPoints(item, f) {
     out.handles = item.handles.map((h, i) => {
       if (!h) return null;
       const p = item.points[i], q = f(p);
-      return { in: vec(p, q, h.in) || null, out: vec(p, q, h.out) || null };
+      return { ...h, in: vec(p, q, h.in) || null, out: vec(p, q, h.out) || null };
     });
   }
   return out;
@@ -196,16 +260,38 @@ export function rotate(item, cx, cy, radians) {
  *  a longer or shorter path. */
 export const scale = (item, cx, cy, k) => mapPoints(item, ([x, y]) => [cx + (x - cx) * k, cy + (y - cy) * k]);
 
-/** Stretch about the anchor [ax, ay] by kx along x and ky along y (an edge drag). LEDs and fit runs scale; a
- *  fixed-spacing run keeps its shape and spacing and just moves: its bounding-box centre follows the stretch. */
+/** Stretch about the anchor [ax, ay] by kx along x and ky along y (an edge drag). The shape stretches; a path
+ *  (fixed-spacing) run keeps its spacing, so its LEDs re-flow along the new curve. */
 export function stretchXY(item, [ax, ay], kx, ky) {
-  const f = ([x, y]) => [ax + (x - ax) * kx, ay + (y - ay) * ky];
-  if (item.kind === "run" && item.layout === "spacing") {
-    const b = bounds([item]);
-    const [nx, ny] = f([b.cx, b.cy]);
-    return translate(item, nx - b.cx, ny - b.cy);
-  }
-  return mapPoints(item, f);
+  return mapPoints(item, ([x, y]) => [ax + (x - ax) * kx, ay + (y - ay) * ky]);
+}
+
+/** Bisection for the factor f in [lo, ...) where g(f) (increasing) reaches target; null when it can't. */
+function solveFactor(g, target, lo = 1e-3) {
+  if (g(lo) > target) return null;
+  let hi = 1;
+  while (g(hi) < target) { hi *= 2; if (hi > 1e4) return null; }
+  for (let n = 0; n < 50; n++) { const mid = (lo + hi) / 2; if (g(mid) < target) lo = mid; else hi = mid; }
+  return (lo + hi) / 2;
+}
+
+/** Stretch a path run along one `axis` ("x", "y") or both ("both") about its bounding-box centre until its path is
+ *  `target` cm long (default: as long as its strip). null when that axis can't get it there. */
+export function matchLength(item, axis, target = fixedLength(item)) {
+  const b = bounds([item]);
+  if (!b) return null;
+  const at = [b.cx, b.cy];
+  const make = (f) => stretchXY(item, at, axis === "y" ? 1 : f, axis === "x" ? 1 : f);
+  const f = solveFactor((v) => runLength(make(v)), target);
+  return f === null ? null : make(f);
+}
+
+/** Length-locked stretch: stretch by k along `axis` (anchored at `anchor` on that axis) and squeeze or spread the
+ *  other axis about the run's centre, so the path stays `target` cm (the strip can't stretch). Falls back to the
+ *  plain stretch when no squeeze can get there. */
+export function lockedStretch(item, axis, anchor, k, target = fixedLength(item)) {
+  const first = axis === "x" ? stretchXY(item, [anchor, 0], k, 1) : stretchXY(item, [0, anchor], 1, k);
+  return matchLength(first, axis === "x" ? "y" : "x", target) || first;
 }
 
 /** One-axis stretch: `axis` "x" or "y", `anchor` the coordinate that stays put, `k` the factor. */
@@ -258,15 +344,11 @@ const lerp = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
 /** Insert a point on segment `seg` near p. A straight segment gets the point `at` (default: p projected onto it);
  *  a curve is split where it passes closest to p, keeping its shape. */
 export function insertPoint(item, seg, p, at = null) {
-  const points = item.points.map((q) => [q[0], q[1]]);
-  const handles = item.handles ? item.handles.map((h) => (h ? { in: h.in, out: h.out } : null)) : null;
   if (!isCurve(item, seg)) {
-    const a = points[seg], b = points[seg + 1];
+    const a = item.points[seg], b = item.points[seg + 1];
     const dx = b[0] - a[0], dy = b[1] - a[1], len2 = dx * dx + dy * dy;
     const k = len2 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2)) : 0.5;
-    points.splice(seg + 1, 0, r3p(at || lerp(a, b, k)));
-    if (handles) handles.splice(seg + 1, 0, null);
-    return { ...item, points, ...(handles ? { handles } : {}) };
+    return splitSegment(item, seg, k, at);
   }
   const c = segmentControls(item.points, item.handles, seg);
   let bestT = 0.5, bestD = Infinity;
@@ -274,17 +356,71 @@ export function insertPoint(item, seg, p, at = null) {
     const t = i / 100, d = dist(cubicAt(c, t), p);
     if (d < bestD) { bestD = d; bestT = t; }
   }
-  // de Casteljau split at bestT
-  const [a, c1, c2, b] = c, t = bestT;
+  let lo = Math.max(0, bestT - 0.01), hi = Math.min(1, bestT + 0.01); // golden-section refine around the best sample
+  for (let n = 0; n < 30; n++) {
+    const m1 = lo + (hi - lo) * 0.382, m2 = lo + (hi - lo) * 0.618;
+    if (dist(cubicAt(c, m1), p) < dist(cubicAt(c, m2), p)) hi = m2; else lo = m1;
+  }
+  return splitSegment(item, seg, (lo + hi) / 2);
+}
+
+/** A new point on segment `seg` at curve parameter t (straight segments: that fraction of the way), the shape kept.
+ *  The new point gets a null pin. `at` overrides the new point's position on a straight segment. */
+export function splitSegment(item, seg, t, at = null) {
+  const points = item.points.map((q) => [q[0], q[1]]);
+  const handles = item.handles ? item.handles.map((h) => (h ? { ...h } : null)) : null;
+  const pins = item.layout === "pixel" ? pinsOf(item) : null;
+  if (pins) pins.splice(seg + 1, 0, null);
+  if (!isCurve(item, seg)) {
+    points.splice(seg + 1, 0, r3p(at || lerp(points[seg], points[seg + 1], t)));
+    if (handles) handles.splice(seg + 1, 0, null);
+    return { ...item, points, ...(handles ? { handles } : {}), ...(pins ? { pins } : {}) };
+  }
+  const c = segmentControls(item.points, item.handles, seg);
+  // de Casteljau split at t
+  const [a, c1, c2, b] = c;
   const p01 = lerp(a, c1, t), p12 = lerp(c1, c2, t), p23 = lerp(c2, b, t);
   const p012 = lerp(p01, p12, t), p123 = lerp(p12, p23, t), m = lerp(p012, p123, t);
   const hs = handles || item.points.map(() => null);
   const rel = (q, o) => r3p([q[0] - o[0], q[1] - o[1]]);
-  hs[seg] = { in: hs[seg]?.in || null, out: rel(p01, a) };
-  hs[seg + 1] = { in: rel(p23, b), out: hs[seg + 1]?.out || null };
+  hs[seg] = { ...hs[seg], in: hs[seg]?.in || null, out: rel(p01, a) };
+  hs[seg + 1] = { ...hs[seg + 1], in: rel(p23, b), out: hs[seg + 1]?.out || null };
   points.splice(seg + 1, 0, r3p(m));
   hs.splice(seg + 1, 0, { in: rel(p012, m), out: rel(p123, m) });
-  return { ...item, points, handles: hs };
+  return { ...item, points, handles: hs, ...(pins ? { pins } : {}) };
+}
+
+/** A new point exactly `d` cm along the run's path (the shape kept); returns {item, index} (index of the point;
+ *  an existing point within 0.05 cm is reused). */
+export function insertAtDistance(item, d) {
+  const knots = knotDistances(item);
+  for (let j = 0; j < knots.length; j++) if (Math.abs(knots[j] - d) < 0.05) return { item, index: j };
+  let seg = 0;
+  while (seg < knots.length - 2 && knots[seg + 1] < d) seg++;
+  const need = d - knots[seg];
+  if (!isCurve(item, seg)) {
+    const segLen = knots[seg + 1] - knots[seg];
+    return { item: splitSegment(item, seg, segLen > 0 ? need / segLen : 0.5), index: seg + 1 };
+  }
+  const c = segmentControls(item.points, item.handles, seg);
+  let lo = 0, hi = 1;
+  for (let n = 0; n < 40; n++) { const mid = (lo + hi) / 2; if (cubicLength(firstPart(c, mid)) < need) lo = mid; else hi = mid; }
+  return { item: splitSegment(item, seg, (lo + hi) / 2), index: seg + 1 };
+}
+
+/** The first part (0..t) of a cubic as its own four control points. */
+function firstPart([a, c1, c2, b], t) {
+  const p01 = lerp(a, c1, t), p12 = lerp(c1, c2, t), p23 = lerp(c2, b, t);
+  const p012 = lerp(p01, p12, t);
+  return [a, p01, p012, lerp(p012, lerp(p12, p23, t), t)];
+}
+
+/** A cubic's length, flattened the same way as a run's path. */
+function cubicLength(c) {
+  const n = curveSteps(c);
+  let l = 0, prev = c[0];
+  for (let i = 1; i <= n; i++) { const q = cubicAt(c, i / n); l += dist(prev, q); prev = q; }
+  return l;
 }
 
 /** Drop the handles of point i (both neighbouring segments go straight on that side). */
@@ -307,18 +443,20 @@ export function smoothHandles(item, i) {
   return { ...item, handles };
 }
 
-/** Move one handle of point i to the absolute position `to`. Smooth (default): the opposite handle turns to stay in
- *  line, keeping its own length (or mirroring when it had none). corner: only this handle moves. */
+/** Move one handle of point i to the absolute position `to`. The point's handle mode decides the other handle:
+ *  smooth (default) turns it to stay in line, keeping its own length (or mirroring when it had none); symmetric
+ *  mirrors it exactly; corner leaves it. `corner: true` (Alt-drag) forces corner for this drag. */
 export function setHandle(item, i, side, to, { corner = false } = {}) {
   const p = item.points[i];
   const v = r3p([to[0] - p[0], to[1] - p[1]]);
   const handles = (item.handles || item.points.map(() => null)).slice();
-  const h = { in: handles[i]?.in || null, out: handles[i]?.out || null };
+  const h = { ...handles[i], in: handles[i]?.in || null, out: handles[i]?.out || null };
   h[side] = v;
   const other = side === "in" ? "out" : "in";
   const hasOther = side === "in" ? i + 1 < item.points.length : i > 0;
-  if (!corner && hasOther) {
-    const len = h[other] ? Math.hypot(...h[other]) : Math.hypot(...v);
+  const mode = corner ? "corner" : h.mode || "smooth";
+  if (mode !== "corner" && hasOther) {
+    const len = h[other] && mode === "smooth" ? Math.hypot(...h[other]) : Math.hypot(...v);
     const vl = Math.hypot(...v) || 1;
     h[other] = r3p([(-v[0] / vl) * len, (-v[1] / vl) * len]);
   }
@@ -415,11 +553,187 @@ export function setPathLength(item, target) {
   return out;
 }
 
-/** Switch a fit run to fixed spacing, keeping how it looks now (the current spacing becomes the spacing). */
+/** Switch a pixel (or fit) run to a path (fixed-spacing) run: the curve stays, its LEDs spread evenly at today's
+ *  average spacing (pins go). */
 export function toFixedSpacing(item) {
   const len = runLength(item);
   const spacing = item.count > 1 ? len / (item.count - 1) : item.spacing || DEFAULT_SPACING;
-  return { ...item, layout: "spacing", offset: 0, spacing: Math.round(Math.max(0.01, spacing) * 10000) / 10000 };
+  const { pins, ...rest } = item;
+  return { ...rest, layout: "spacing", offset: 0, spacing: Math.round(Math.max(0.01, spacing) * 10000) / 10000 };
+}
+
+/** The path with a straight piece `extra` cm long added at its end, along the direction it ends in. */
+export function extendStraight(item, extra) {
+  const path = itemPath(item);
+  const end = path[path.length - 1];
+  const dir = unit(path[path.length - 2] || end, end, [1, 0]);
+  const out = { ...item, points: [...item.points, r3p([end[0] + dir[0] * extra, end[1] + dir[1] * extra])] };
+  if (item.handles) out.handles = [...item.handles.slice(0, -1), item.handles.at(-1) ? { ...item.handles.at(-1), out: null } : null, null];
+  if (item.handles && !out.handles.some(Boolean)) delete out.handles;
+  if (item.pins) out.pins = [...item.pins, null];
+  return out;
+}
+
+/** The same path walked the other way (points and handles reversed; in/out handles swap). */
+export function reversePath(item) {
+  const out = { ...item, points: item.points.slice().reverse() };
+  if (item.handles) out.handles = item.handles.slice().reverse().map((h) => (h ? { ...h, in: h.out, out: h.in } : null));
+  if (item.pins) out.pins = item.pins.slice().reverse();
+  return out;
+}
+
+/** Switch a run to pixel layout, keeping every LED where it is: a fit run just gets its ends pinned; a path run's
+ *  curve is trimmed (or extended) so it starts on LED 0 and ends on the last LED. Inner points stay unpinned. */
+export function toPixel(item) {
+  let it = item;
+  if (item.layout === "spacing" && item.count > 1) {
+    // Fit the path to the strip: LEDs past the end carry on straight (as expandItem draws them), so extend with a
+    // straight piece; trim when the path is longer. Then the same at the start for the offset.
+    const fit = (x, want) => {
+      const len = runLength(x);
+      if (want > len + 1e-6) return extendStraight(x, want - len);
+      return want < len - 1e-6 ? setPathLength(x, want) : x;
+    };
+    const off = it.offset || 0;
+    it = fit(it, fixedLength(it));
+    if (Math.abs(off) > 1e-6) it = reversePath(fit(reversePath(it), runLength(it) - off));
+  }
+  const { pins, ...rest } = it;
+  return fixPins({ ...rest, layout: "pixel", offset: 0 });
+}
+
+/** A pixel run with valid pins (one per point, ends 0 and count - 1, inner ones increasing and inside the run);
+ *  other layouts lose any pins. */
+export function fixPins(item) {
+  if (item.kind !== "run") return item;
+  if (item.layout !== "pixel") {
+    if (!("pins" in item)) return item;
+    const { pins, ...rest } = item;
+    return rest;
+  }
+  const raw = pinsOf(item), last = Math.max(0, item.count - 1);
+  let prev = 0;
+  const pins = raw.map((k, j) => {
+    if (j === 0 || j === raw.length - 1) return k;
+    if (k === null || k <= prev || k >= last) return null;
+    prev = k;
+    return k;
+  });
+  return { ...item, pins };
+}
+
+/** Pin point j of a pixel run to LED k (0-based along the run); null unpins it. Returns {item} or {error}. */
+export function setPin(item, j, k) {
+  const pins = pinsOf(item);
+  if (j === 0 || j === pins.length - 1) return { error: "The ends are always the first and last LED of the run." };
+  if (k !== null) {
+    k = Math.round(k);
+    let lo = 0, hi = item.count - 1;
+    for (let a = j - 1; a >= 0; a--) if (pins[a] !== null) { lo = pins[a]; break; }
+    for (let b = j + 1; b < pins.length; b++) if (pins[b] !== null) { hi = pins[b]; break; }
+    if (k <= lo || k >= hi) return { error: `That point sits between LEDs ${lo} and ${hi} of the run, so it needs an LED in between.` };
+  }
+  pins[j] = k;
+  return { item: { ...item, layout: "pixel", pins } };
+}
+
+/** Pin LED k of a pixel run to the spot `d` cm along its path (a point is added there unless one is already on it).
+ *  Returns {item, index} or {error}. */
+export function pinAtDistance(item, k, d) {
+  const { item: withPoint, index } = insertAtDistance(item.layout === "fit" ? toPixel(item) : item, d);
+  if (pinsOf(withPoint)[index] === k) return { item: withPoint, index };
+  const res = setPin(withPoint, index, k);
+  return res.error ? res : { item: res.item, index };
+}
+
+/** A run without point i (its handle and pin go with it). */
+export function removePoint(item, i) {
+  const out = { ...item, points: item.points.filter((_, j) => j !== i) };
+  if (item.handles) {
+    const handles = item.handles.filter((_, j) => j !== i);
+    if (handles.some(Boolean)) out.handles = handles; else delete out.handles;
+  }
+  if (item.layout === "pixel") out.pins = pinsOf(item).filter((_, j) => j !== i);
+  return fixPins(out);
+}
+
+/** Make segment i straight (the handles facing along it go). */
+export function straightenSegment(item, i) {
+  if (!item.handles) return item;
+  const handles = item.handles.map((h, j) => {
+    if (!h || (j !== i && j !== i + 1)) return h;
+    const n = { ...h, [j === i ? "out" : "in"]: null };
+    return n.in || n.out ? n : null;
+  });
+  const out = { ...item, handles };
+  if (!handles.some(Boolean)) delete out.handles;
+  return out;
+}
+
+/** Set point i's handle mode: "smooth" / "symmetric" (gives the point curve handles when it has none; symmetric
+ *  evens their lengths) or "corner" (the handles move independently from now on). */
+export function setHandleMode(item, i, mode) {
+  let it = item.handles?.[i] ? item : smoothHandles(item, i);
+  const h = { ...it.handles[i], mode };
+  if (mode === "symmetric" && h.in && h.out) {
+    const len = (Math.hypot(...h.in) + Math.hypot(...h.out)) / 2, a = Math.hypot(...h.out) || 1;
+    h.out = r3p([(h.out[0] / a) * len, (h.out[1] / a) * len]);
+    h.in = r3p([(-h.out[0]), (-h.out[1])]);
+  }
+  const handles = it.handles.slice();
+  handles[i] = h;
+  return { ...it, handles };
+}
+
+/** Points from..to of a run as its own path (the outer handles of the cut ends go). */
+function subPath(src, from, to) {
+  const out = { ...src, points: src.points.slice(from, to + 1) };
+  if (src.handles) {
+    const hs = src.handles.slice(from, to + 1).map((h) => (h ? { ...h } : null));
+    const L = hs.length - 1;
+    if (hs[0]) hs[0] = hs[0].out ? { ...hs[0], in: null } : null;
+    if (hs[L]) hs[L] = hs[L].in ? { ...hs[L], out: null } : null;
+    if (hs.some(Boolean)) out.handles = hs; else delete out.handles;
+  }
+  return out;
+}
+
+/** Split a run in two at point i: the first part keeps the LEDs up to that point, the second the rest, every LED
+ *  where it was (a pixel run is cut between the two LEDs either side of the point). Returns [first, second] (ids from newId) or null when one side would have no LEDs. */
+export function splitRun(item, i, newId) {
+  if (i <= 0 || i >= item.points.length - 1) return null;
+  const starts = (n1) => (item.reverse ? [item.start + item.count - n1, item.start] : [item.start, item.start + n1]);
+  if (item.layout === "spacing") {
+    const D = knotDistances(item)[i], off = item.offset || 0;
+    const n1 = Math.floor((D - off) / item.spacing + 1e-6) + 1;
+    if (n1 < 1 || n1 >= item.count) return null;
+    const [sa, sb] = starts(n1);
+    return [{ ...subPath(item, 0, i), id: newId(), count: n1, start: sa },
+            { ...subPath(item, i, item.points.length - 1), id: newId(), count: item.count - n1, start: sb,
+              offset: Math.round((off + n1 * item.spacing - D) * 1000) / 1000 }];
+  }
+  // pixel / fit: cut between the last LED at or before this point (k) and the next one, pinning both where they are
+  let px = item.layout === "pixel" ? item : toPixel(item);
+  const D = knotDistances(px)[i], length = runLength(px);
+  let k = pinsOf(px)[i];
+  if (k === null) {
+    k = -1;
+    for (let q = 0; q < px.count; q++) if (ledDistance(px, q, length) <= D + 1e-6) k = q;
+  }
+  if (k < 0 || k >= px.count - 1) return null;
+  const pin = (it, q) => {
+    const at = insertAtDistance(it, ledDistance(px, q, length));
+    if (pinsOf(at.item)[at.index] === q) return at;
+    const res = setPin(at.item, at.index, q);
+    return res.error ? null : { item: res.item, index: at.index };
+  };
+  const A = pin(px, k);
+  const B = A && pin(A.item, k + 1);
+  if (!B) return null;
+  const whole = B.item, pins = pinsOf(whole), ia = pins.indexOf(k), ib = B.index, [sa, sb] = starts(k + 1);
+  return [fixPins({ ...subPath(whole, 0, ia), id: newId(), layout: "pixel", count: k + 1, start: sa, pins: pins.slice(0, ia + 1) }),
+          fixPins({ ...subPath(whole, ib, whole.points.length - 1), id: newId(), layout: "pixel", count: whole.count - k - 1, start: sb,
+                    pins: pins.slice(ib).map((q) => (q === null ? null : q - k - 1)) })];
 }
 
 /** While drawing a fixed-length run: the cursor point, held back so the draft is no longer than `limit` cm.

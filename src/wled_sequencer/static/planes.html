@@ -10,7 +10,7 @@
   <meta name="theme-color" content="#202145">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
   <link rel="stylesheet" href="/css/config.css?v=1">
-  <link rel="stylesheet" href="/css/planes.css?v=6">
+  <link rel="stylesheet" href="/css/planes.css?v=7">
   <link rel="stylesheet" href="/css/nav.css?v=1">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/lua/lua.min.js"></script>
@@ -65,12 +65,13 @@
         <label class="tb-field" title="Index of the next LED or run start on that strip">Next #
           <input id="next-index" type="number" min="0" step="1" value="0"></label>
         <span id="run-opts" class="tb-group" hidden>
-          <label class="tb-field">Layout <select id="run-layout"><option value="spacing">fixed spacing</option><option value="fit">fit</option></select></label>
+          <label class="tb-field" title="Path: the curve decides, LEDs sit at a fixed spacing along it. Pixel: the LEDs decide, pin them where they really are">Layout <select id="run-layout"><option value="spacing">path (fixed spacing)</option><option value="pixel">pixel (fit, pin LEDs)</option></select></label>
           <label class="tb-field" title="cm between LEDs (60/m = 1.667)">Spacing <input id="run-spacing" type="number" min="0.01" step="any" value="1.667"></label>
           <label class="tb-field" title="Empty: as many as fit the path">Count <input id="run-count" type="number" min="1" step="1" placeholder="auto"></label>
         </span>
         <label class="tb-field" title="Grid size in cm">Grid <input id="grid-size" type="number" min="0.1" step="any" value="5"></label>
         <label class="switch small" title="Snap to grid and to existing points"><input type="checkbox" id="snap" checked> Snap</label>
+        <label class="switch small" title="Stretching a Path run keeps it as long as its strip: pull it taller and it gets narrower"><input type="checkbox" id="lock-length"> Lock length</label>
         <label class="switch small" title="Light an item on the real strip when you hover it"><input type="checkbox" id="hover-identify" checked> Identify</label>
         <span class="tb-pair">
           <button type="button" class="btn btn-small" id="undo-btn" title="Undo (Ctrl+Z)" aria-label="Undo">↶</button>
@@ -88,6 +89,7 @@
           </div>
         </div>
         <div id="cursor-readout" class="pl-readout mono"></div>
+        <div id="nudge-pill" class="pl-nudge" hidden role="status" aria-live="polite"></div>
       </div>
     </section>
 
@@ -130,6 +132,6 @@
   </main>
 
   <input type="file" id="guide-file" accept="image/jpeg,image/png,image/webp" hidden>
-  <script type="module" src="/js/planes.js?v=8"></script>
+  <script type="module" src="/js/planes.js?v=9"></script>
 </body>
 </html>

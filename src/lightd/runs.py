@@ -173,13 +173,15 @@ class PlaneTest(Overlay):
 
 
 class Highlight(Overlay):
-    """A few LEDs lit in one color for a few seconds (finding items on the real strips); the rest of the channel dark."""
+    """A few LEDs lit for a few seconds (finding items on the real strips, the editor's indicators); the rest of the
+    channel dark. ``leds``: per target, a set of indices (all in ``color``) or a dict index -> its own color."""
 
     kind = "highlight"
 
-    def __init__(self, plane: str, leds: dict[Target, set[int]], color: tuple[int, int, int], seconds: float) -> None:
+    def __init__(self, plane: str, leds: dict[Target, Any], color: tuple[int, int, int], seconds: float) -> None:
         super().__init__(plane, list(leds))
-        self.leds = leds
+        self.leds: dict[Target, dict[int, tuple[int, int, int]]] = {
+            t: (dict(v) if isinstance(v, dict) else {n: color for n in v}) for t, v in leds.items()}
         self.color = color
         self.seconds = seconds
         self.until = time.monotonic() + seconds
@@ -187,18 +189,21 @@ class Highlight(Overlay):
     def expired(self, now: float) -> bool:
         return now >= self.until
 
-    def render(self, target: Target, count: int, now: float, reversed: bool, rgbw: bool, strip: int, strips: int) -> bytes:
-        r, g, b = self.color
+    @staticmethod
+    def _pixel(rgb: tuple[int, int, int], rgbw: bool) -> bytes:
+        r, g, b = rgb
         if rgbw:
             w = min(r, g, b)
-            px, size = bytes((r - w, g - w, b - w, w)), 4
-        else:
-            px, size = bytes((r, g, b)), 3
+            return bytes((r - w, g - w, b - w, w))
+        return bytes((r, g, b))
+
+    def render(self, target: Target, count: int, now: float, reversed: bool, rgbw: bool, strip: int, strips: int) -> bytes:
+        size = 4 if rgbw else 3
         out = bytearray(size * count)
-        for n in self.leds.get(target, ()):
+        for n, rgb in self.leds.get(target, {}).items():
             if 0 <= n < count:
                 i = count - 1 - n if reversed else n
-                out[i * size:(i + 1) * size] = px
+                out[i * size:(i + 1) * size] = self._pixel(rgb, rgbw)
         return bytes(out)
 
     def to_dict(self) -> dict[str, Any]:
@@ -616,7 +621,7 @@ class RunManager:
                     return ov
         raise KeyError(plane)
 
-    def highlight(self, plane: str, leds: dict[Target, set[int]], color: tuple[int, int, int], seconds: float) -> Highlight:
+    def highlight(self, plane: str, leds: dict[Target, Any], color: tuple[int, int, int], seconds: float) -> Highlight:
         """Light just these LEDs for a few seconds; replaces the plane's previous highlight."""
         if not leds:
             raise ValueError("Nothing to highlight")

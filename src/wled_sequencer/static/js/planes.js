@@ -13,10 +13,12 @@
 
 import { LuaFactory } from "https://cdn.jsdelivr.net/npm/wasmoon@1.16.0/+esm";
 import {
-  DEFAULT_SPACING, bounds, clampDraft, clearHandles, dist, expandItem, explode, fitCount, fixedLength, flatten,
-  insertPoint, itemPath, itemPoints, nearestRunSegment, nearestSegment, nextIndex, pathLength, resolveItems, ropeDrag,
-  rotate, runLength, scale, setHandle, setPathLength, smoothHandles, snapTo, stretchXY, toFixedSpacing, translate,
-} from "./plane-geom.js?v=6";
+  DEFAULT_SPACING, bounds, clearHandles, dist, expandItem, explode, fitCount, fixPins, fixedLength, flatten,
+  indexOfK, insertPoint, isPixel, itemPath, itemPoints, kOfIndex, knotDistances, ledDistance, lockedStretch,
+  matchLength, nearestRunSegment, nearestSegment, nextIndex, pathLength, pinAtDistance, pinsOf, removePoint,
+  resolveItems, ropeDrag, rotate, runLength, scale, setHandle, setHandleMode, setPin, smoothHandles, snapTo,
+  splitRun, straightenSegment, stretchXY, toFixedSpacing, toPixel, translate,
+} from "./plane-geom.js?v=7";
 import { initAssistant, askQuick } from "./assistant.js?v=2";
 
 const API = "/engine/api";
@@ -109,6 +111,9 @@ const S = {
   test: null, // the running plane test (from lightd), or null
   lastHighlight: 0,
   hoverTimer: null,
+  ind: new Set(), // ids of runs in indicator mode (this browser only; their indicator settings live on the run)
+  nudge: null, // {id, k0, index0, index, d, color}: an indicator being nudged with the arrow keys
+  menu: null, // the open context menu's element
 };
 window.__planes = S; // for poking at the editor from the console (and browser tests)
 
@@ -205,11 +210,16 @@ function renderPlaneList() {
 }
 
 async function openPlane(id, { keepView = false } = {}) {
-  if (S.plane && S.plane.id !== id) await stopTest(true);
+  if (S.plane && S.plane.id !== id) {
+    await stopTest(true);
+    endNudge(false);
+    if (indOnStrip) { indOnStrip = false; api("DELETE", `/planes/${encodeURIComponent(S.plane.id)}/highlight`).catch(() => {}); }
+  }
   const plane = await api("GET", `/planes/${encodeURIComponent(id)}`);
   applyPlane(plane, { resetHistory: true });
   history.replaceState(null, "", `#${encodeURIComponent(id)}`);
   restorePrefs();
+  refreshIndicators(0);
   if (!keepView) fitView();
   renderPlaneList();
   renderTargetSelect();
@@ -271,7 +281,9 @@ function restorePrefs() {
     if (typeof p.snap === "boolean") $("snap").checked = p.snap;
     if (p.target) S.activeTarget = p.target;
     if (p.spacing) $("run-spacing").value = p.spacing;
-    if (p.layout) $("run-layout").value = p.layout;
+    if (p.layout) $("run-layout").value = p.layout === "fit" ? "pixel" : p.layout;
+    if (typeof p.lock === "boolean") $("lock-length").checked = p.lock;
+    S.ind = new Set((p.ind || []).filter((id) => S.items.some((i) => i.id === id)));
   } catch { /* fresh */ }
 }
 
@@ -279,7 +291,8 @@ function savePrefs() {
   if (!S.plane) return;
   localStorage.setItem(prefsKey(), JSON.stringify({
     grid: Number($("grid-size").value), snap: $("snap").checked, target: S.activeTarget,
-    spacing: Number($("run-spacing").value), layout: $("run-layout").value,
+    spacing: Number($("run-spacing").value), layout: $("run-layout").value, lock: $("lock-length").checked,
+    ind: [...S.ind],
   }));
 }
 
@@ -542,6 +555,7 @@ function drawNow() {
     const hovered = S.hover === item.id;
     const color = targetColor(item.target);
     const { leds } = expandItem(item);
+    const marks = item.kind === "run" && S.ind.has(item.id) ? indicatorMarks(item) : null;
     if (item.kind === "run") {
       ctx.beginPath();
       traceRun(item.points, item.handles);
@@ -550,6 +564,7 @@ function drawNow() {
       ctx.lineWidth = selected ? 3 : hovered ? 2.5 : 1.5;
       ctx.stroke();
       ctx.globalAlpha = 1;
+      if (item.layout === "spacing") drawStripEnds(item, selected || hovered);
       // direction: arrow at the start-index end
       const first = leds.find((l) => l.index === item.start);
       const second = leds.find((l) => l.index === item.start + 1);
@@ -558,6 +573,39 @@ function drawNow() {
     for (const led of leds) {
       const [sx, sy] = toScreen(led.x, led.y);
       const key = `${item.target}#${led.index}`;
+      if (led.off) { // a strip LED with no path under it: carries on straight off the end
+        ctx.beginPath();
+        ctx.arc(sx, sy, ledR, 0, Math.PI * 2);
+        ctx.strokeStyle = css("--err");
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        if (!marks?.has(led.index)) continue;
+      }
+      const mark = marks?.get(led.index);
+      if (marks && !mark) { // indicator mode: everything that isn't an indicator steps back
+        ctx.globalAlpha = 0.22;
+        ctx.beginPath();
+        ctx.arc(sx, sy, ledR * 0.8, 0, Math.PI * 2);
+        ctx.fillStyle = previewing ? S.preview.colors.get(key) || "#000" : color;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        continue;
+      }
+      if (mark) {
+        const nudged = S.nudge?.id === item.id && S.nudge.index0 === led.index;
+        ctx.globalAlpha = nudged ? 0.35 : 1;
+        ctx.beginPath();
+        ctx.arc(sx, sy, ledR + 2, 0, Math.PI * 2);
+        ctx.fillStyle = mark.color;
+        ctx.fill();
+        ctx.strokeStyle = "#fff";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        if (mark.custom >= 0) { ctx.beginPath(); ctx.arc(sx, sy, ledR + 5, 0, Math.PI * 2); ctx.strokeStyle = mark.color; ctx.stroke(); }
+        ctx.globalAlpha = 1;
+        drawTag(`#${led.index}${mark.label ? ` ${mark.label}` : ""}`, sx + ledR + 5, sy - ledR - 3, mark.color);
+        continue;
+      }
       let fill = color;
       if (previewing) fill = S.preview.colors.get(key) || "#000";
       ctx.beginPath();
@@ -587,6 +635,7 @@ function drawNow() {
       ctx.stroke();
     }
     if (item.kind === "run" && selected && S.selection.size === 1 && S.tool === "select") {
+      const pins = isPixel(item) ? pinsOf(item) : null;
       item.points.forEach(([x, y], i) => {
         const [sx, sy] = toScreen(x, y);
         const picked = S.vertex?.id === item.id && S.vertex.index === i;
@@ -594,7 +643,12 @@ function drawNow() {
         ctx.strokeStyle = css("--accent");
         ctx.lineWidth = 1.5;
         const curved = item.handles?.[i];
-        if (curved) { ctx.beginPath(); ctx.arc(sx, sy, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+        if (pins && pins[i] !== null) { // pinned to an LED: a diamond, labelled with the LED
+          ctx.beginPath();
+          ctx.moveTo(sx, sy - 6); ctx.lineTo(sx + 6, sy); ctx.lineTo(sx, sy + 6); ctx.lineTo(sx - 6, sy); ctx.closePath();
+          ctx.fill(); ctx.stroke();
+          drawTag(`#${indexOfK(item, pins[i])}`, sx + 8, sy + 14, css("--accent"));
+        } else if (curved) { ctx.beginPath(); ctx.arc(sx, sy, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
         else { ctx.fillRect(sx - 4, sy - 4, 8, 8); ctx.strokeRect(sx - 4, sy - 4, 8, 8); }
       });
       for (const h of handleKnobs(item)) {
@@ -610,6 +664,31 @@ function drawNow() {
         ctx.fill();
         ctx.stroke();
       }
+    }
+  }
+
+  // the indicator being nudged: a pulsing ring on its spot, a small ring on where the nudged LED is mapped now
+  if (S.nudge) {
+    const n = S.nudge, item = S.items.find((i) => i.id === n.id);
+    if (item) {
+      const [sx, sy] = toScreen(...n.pos);
+      const r = ledR + 6 + 3 * (0.5 + 0.5 * Math.sin(performance.now() / 160));
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.strokeStyle = n.color;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      const now = expandItem(item).leds.find((l) => l.index === n.index);
+      if (now && n.index !== n.index0) {
+        const [nx, ny] = toScreen(now.x, now.y);
+        ctx.beginPath();
+        ctx.arc(nx, ny, ledR + 3, 0, Math.PI * 2);
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      drawTag(`#${n.index}`, sx + r + 3, sy + 4, n.color);
     }
   }
 
@@ -663,6 +742,67 @@ function drawNow() {
     ctx.fillRect(Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay));
     ctx.strokeRect(Math.min(ax, bx) + 0.5, Math.min(ay, by) + 0.5, Math.abs(bx - ax), Math.abs(by - ay));
   }
+}
+
+/** A small label with a dark backing, readable over the photo. */
+function drawTag(text, x, y, color) {
+  ctx.save();
+  ctx.font = "11px ui-monospace, monospace";
+  const w = ctx.measureText(text).width;
+  ctx.fillStyle = "rgba(10,10,20,0.72)";
+  ctx.fillRect(x - 2, y - 10, w + 4, 13);
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+/** Part of a polyline from d0 to d1 cm along it. */
+function slicePath(path, d0, d1) {
+  const out = [];
+  let at = 0;
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1], b = path[i], seg = dist(a, b);
+    const lerpAt = (d) => { const k = seg ? (d - at) / seg : 0; return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]; };
+    if (at + seg >= d0 && at <= d1) {
+      if (!out.length) out.push(lerpAt(Math.max(d0, at)));
+      out.push(at + seg <= d1 ? b : lerpAt(d1));
+    }
+    at += seg;
+  }
+  return out;
+}
+
+/** A path run's strip on its curve: a tick where the strip ends (and starts, with an offset) and the path the strip
+ *  doesn't reach dashed over. */
+function drawStripEnds(item, strong) {
+  const path = itemPath(item);
+  const L = pathLength(path), off = item.offset || 0, end = fixedLength(item);
+  ctx.save();
+  ctx.strokeStyle = css("--muted");
+  ctx.globalAlpha = strong ? 1 : 0.7;
+  const dashed = (d0, d1) => {
+    const part = slicePath(path, d0, d1);
+    if (part.length < 2) return;
+    ctx.beginPath();
+    part.forEach((p, i) => (i ? ctx.lineTo(...toScreen(...p)) : ctx.moveTo(...toScreen(...p))));
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  const tick = (d) => {
+    const a = toScreen(...slicePath(path, Math.max(0, d - 0.5), d)[0] || path[0]);
+    const b = toScreen(...(slicePath(path, d, Math.min(L, d + 0.5)).at(-1) || path.at(-1)));
+    let nx = -(b[1] - a[1]), ny = b[0] - a[0];
+    const l = Math.hypot(nx, ny) || 1;
+    nx = (nx / l) * 9; ny = (ny / l) * 9;
+    const m = toScreen(...slicePath(path, d, d)[0] || path.at(-1));
+    ctx.beginPath(); ctx.moveTo(m[0] - nx, m[1] - ny); ctx.lineTo(m[0] + nx, m[1] + ny);
+    ctx.lineWidth = 2; ctx.stroke();
+  };
+  if (off > 0.5 && off < L) { dashed(0, off); tick(off); }
+  if (end < L - 0.5) { dashed(Math.max(0, end), L); tick(Math.max(0, end)); }
+  ctx.restore();
 }
 
 /** Add a run's line to the current canvas path: straight segments as lines, curves as real beziers. */
@@ -934,6 +1074,31 @@ function hitVertex(sx, sy) {
 
 const near = (a, b, r = 8) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= r;
 
+/** The point of a run under the pointer: the selected run's first, then any run's. */
+function hitAnyVertex(sx, sy) {
+  const runs = S.items.filter((i) => i.kind === "run" && !i.hidden);
+  runs.sort((a, b) => S.selection.has(b.id) - S.selection.has(a.id));
+  for (const item of runs) {
+    for (let i = item.points.length - 1; i >= 0; i--) if (near(toScreen(...item.points[i]), [sx, sy], 7)) return { item, index: i };
+  }
+  return null;
+}
+
+/** The LED dot under the pointer (nearest within reach), selected items first: {item, led}. */
+function hitLed(sx, sy) {
+  const reach = Math.max(HIT_PX, Math.min(5, 0.45 * S.view.scale) + 3);
+  let best = null, bestD = reach;
+  for (const item of S.items) {
+    if (item.hidden) continue;
+    const bonus = S.selection.has(item.id) ? 2 : 0;
+    for (const led of expandItem(item).leds) {
+      const d = Math.hypot(...toScreen(led.x, led.y).map((v, i) => v - [sx, sy][i])) - bonus;
+      if (d < bestD) { bestD = d; best = { item, led }; }
+    }
+  }
+  return best;
+}
+
 // ---------- snapping ----------
 
 function snapPoint([x, y], { exclude } = {}) {
@@ -972,28 +1137,24 @@ function setTool(tool) {
   draw();
 }
 
-/** Spacing, count and (in fixed mode) the longest path the run being drawn may have. */
+/** Layout, spacing and count of the run being drawn. Path runs map the whole strip (the Count field, or what's left
+ *  of the strip from Next #): when the path is shorter, the rest shows past its end. */
 function draftSpec() {
-  const layout = $("run-layout").value;
+  const layout = $("run-layout").value === "spacing" ? "spacing" : "pixel";
   const spacing = Number($("run-spacing").value) || DEFAULT_SPACING;
   const start = Math.max(0, Number($("next-index").value) || 0);
   const countField = Math.round(Number($("run-count").value));
   const stripLen = S.targets.get(S.activeTarget)?.length;
-  // Fixed spacing: the strip is as long as it is, so the path can't outgrow it: count LEDs (or what's left of the strip).
   const fixedCount = countField >= 1 ? countField : stripLen ? Math.max(1, stripLen - start) : null;
-  const limit = layout === "spacing" && fixedCount ? (fixedCount - 1) * spacing : Infinity;
-  return { layout, spacing, start, countField, fixedCount, limit };
+  return { layout, spacing, start, countField, fixedCount };
 }
 
-/** The draft's points and handles, with the cursor as the next point (held back in fixed mode). */
+/** The draft's points and handles, with the cursor as the next point. */
 function draftShape() {
   const points = [...S.runDraft];
   const handles = [...(S.runDraftH || S.runDraft.map(() => null))];
   if (S.cursor && !S.drag) {
-    const { limit } = draftSpec();
-    let c = snapPoint(S.cursor);
-    if (Number.isFinite(limit)) c = clampDraft(points, c, limit, handles);
-    points.push(c);
+    points.push(snapPoint(S.cursor));
     handles.push(null);
   }
   return { points, handles: handles.some(Boolean) ? handles : null };
@@ -1005,12 +1166,12 @@ function draftItem(points, handles = null) {
   const length = pathLength(flatten(points, handles));
   let count;
   if (countField >= 1) count = countField;
-  else if (layout === "fit") count = Math.max(2, fitCount(length, spacing));
-  else count = Math.min(fitCount(length, spacing), fixedCount || Infinity);
+  else if (layout === "pixel") count = Math.max(2, fitCount(length, spacing));
+  else count = fixedCount || fitCount(length, spacing);
   const item = { id: "draft", kind: "run", target: S.activeTarget, start, count, points: points.map((p) => p.map(r3)),
                  layout, spacing: r3(spacing), offset: 0, reverse: false };
   if (handles) item.handles = handles.map((h) => (h ? { in: h.in && h.in.map(r3), out: h.out && h.out.map(r3) } : null));
-  return item;
+  return fixPins(item);
 }
 
 function finishRun() {
@@ -1068,27 +1229,29 @@ canvas.addEventListener("pointerdown", (e) => {
     S.drag = { type: "pinch", d0: Math.hypot(a[0] - b[0], a[1] - b[1]), mid: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], view: { ...S.view } };
     return;
   }
-  if (e.button === 1 || spaceDown || e.button === 2) {
+  closeMenu();
+  if (e.button === 1 || spaceDown) {
     S.drag = { type: "pan", start: pos, view: { ...S.view } };
     $("canvas-wrap").classList.add("panning");
     e.preventDefault();
     return;
   }
+  if (e.button === 2) { // right: a click opens the menu, a drag pans (as it always did)
+    S.drag = { type: "rpan", start: pos, view: { ...S.view }, moved: false, chord: (e.buttons & 1) === 1 };
+    e.preventDefault();
+    return;
+  }
   if (e.button !== 0) return;
+  if (S.nudge) endNudge();
   const dbl = isDoubleDown(pos);
 
   if (S.tool === "led") { placeLed(snapPoint(world)); return; }
   if (S.tool === "run") {
-    let p = snapPoint(world);
+    const p = snapPoint(world);
     if (!S.runDraft) { S.runDraft = [p]; S.runDraftH = [null]; }
     else {
       const last = S.runDraft.at(-1);
       if (dbl || near(toScreen(...last), toScreen(...p), 4)) { finishRun(); return; }
-      const { limit } = draftSpec();
-      if (Number.isFinite(limit)) {
-        p = clampDraft(S.runDraft, p, limit, S.runDraftH).map(r3);
-        if (near(toScreen(...last), toScreen(...p), 1)) { banner("That's the whole strip: finish the run (Enter or double-click).", "ok", 2500); draw(); return; }
-      }
       S.runDraft.push(p);
       S.runDraftH.push(null);
     }
@@ -1141,27 +1304,17 @@ canvas.addEventListener("pointerdown", (e) => {
   }
   const v = hitVertex(...pos);
   if (v) {
-    if (e.altKey) { // alt-click deletes a point (a run keeps at least 2)
-      if (v.item.points.length > 2) {
-        checkpoint();
-        replaceItem(removePoint(v.item, v.index));
-        S.vertex = null;
-        commit();
-      }
-      return;
-    }
-    if (dbl) { // double-click a point: drop its handles, or give a corner point smooth ones
+    if (dbl && !e.altKey) { // double-click a point: drop its handles, or give a corner point smooth ones
       checkpoint();
-      let next = v.item.handles?.[v.index] ? clearHandles(v.item, v.index) : smoothHandles(v.item, v.index);
-      if (next.layout === "spacing") next = setPathLength(next, fixedLength(next));
-      replaceItem(next);
+      replaceItem(v.item.handles?.[v.index] ? clearHandles(v.item, v.index) : smoothHandles(v.item, v.index));
       S.vertex = { id: v.item.id, index: v.index };
       commit();
       return;
     }
     checkpoint();
     S.vertex = { id: v.item.id, index: v.index };
-    S.drag = { type: "vertex", id: v.item.id, index: v.index, orig: clone(v.item), moved: false };
+    // Alt: a click deletes the point, a drag pulls the run like a rope (every piece keeps its length)
+    S.drag = { type: "vertex", id: v.item.id, index: v.index, orig: clone(v.item), moved: false, rope: e.altKey };
     renderInspector();
     draw();
     return;
@@ -1171,8 +1324,6 @@ canvas.addEventListener("pointerdown", (e) => {
     const seg = nearestRunSegment(hit, world);
     checkpoint();
     replaceItem(insertPoint(hit, seg.index, world, snapPoint(world, { exclude: hit.id })));
-    const ins = S.items.find((i) => i.id === hit.id);
-    if (ins.layout === "spacing") replaceItem(setPathLength(ins, fixedLength(ins)));
     S.selection = new Set([hit.id]);
     S.vertex = { id: hit.id, index: seg.index + 1 };
     commit();
@@ -1204,19 +1355,6 @@ function replaceItem(item) {
   S.items = S.items.map((i) => (i.id === item.id ? item : i));
 }
 
-/** A run without point i (its handle goes with it); fixed-spacing runs get their length back at the tail. */
-function removePoint(item, i) {
-  const points = item.points.filter((_, j) => j !== i);
-  let out = { ...item, points };
-  if (item.handles) {
-    const handles = item.handles.filter((_, j) => j !== i);
-    out.handles = handles.some(Boolean) ? handles : undefined;
-    if (!out.handles) delete out.handles;
-  }
-  if (out.layout === "spacing") out = setPathLength(out, fixedLength(out));
-  return out;
-}
-
 /** Edge-stretch drag: the dragged edge follows the pointer (snapped to the grid), the opposite edge stays put.
  *  Shift stretches both axes by the same factor (anchored on the opposite edge's middle). */
 function stretchMove(d, world, uniform) {
@@ -1230,7 +1368,13 @@ function stretchMove(d, world, uniform) {
   const k = Math.max(0.01, (sign * (edgeAt - anchor)) / size);
   const kx = horiz || uniform ? k : 1, ky = !horiz || uniform ? k : 1;
   const at = horiz ? [anchor, uniform ? b.cy : 0] : [uniform ? b.cx : 0, anchor];
-  S.items = d.orig.map((i) => (S.selection.has(i.id) ? stretchXY(i, at, kx, ky) : i));
+  // Lock length: a path run's strip can't stretch, so pulling one way squeezes the other (taller = narrower)
+  const locked = $("lock-length").checked && !uniform;
+  S.items = d.orig.map((i) => {
+    if (!S.selection.has(i.id)) return i;
+    if (locked && i.kind === "run" && i.layout === "spacing") return lockedStretch(i, horiz ? "x" : "y", anchor, k);
+    return stretchXY(i, at, kx, ky);
+  });
   d.moved = true;
   d.size = [(b.x1 - b.x0) * kx, (b.y1 - b.y0) * ky];
   recompute();
@@ -1258,6 +1402,28 @@ canvas.addEventListener("pointermove", (e) => {
   if (!d) {
     updateHover(pos);
     if (S.runDraft) draw();
+    return;
+  }
+  if (d.type === "rpan") {
+    if (e.buttons & 1) d.chord = true;
+    if (!d.moved && !near(pos, d.start, 4)) { d.moved = true; $("canvas-wrap").classList.add("panning"); }
+    if (d.moved) {
+      S.fitted = false;
+      S.view.ox = d.view.ox + pos[0] - d.start[0];
+      S.view.oy = d.view.oy + pos[1] - d.start[1];
+      draw();
+    }
+    return;
+  }
+  if ((e.buttons & 3) === 3 && d.type !== "pan" && d.type !== "pinch") { // left + right together: pan
+    if (d.orig && ["move", "stretch", "rotate", "scale"].includes(d.type)) S.items = d.orig;
+    else if (d.orig && ["vertex", "handle"].includes(d.type)) replaceItem(d.orig);
+    if (d.origGuide && S.guide) S.guide = { ...S.guide, ...d.origGuide };
+    if (["move", "vertex", "handle", "stretch", "rotate", "scale", "guide-move", "guide-rotate", "guide-cscale", "guide-corner"].includes(d.type)) S.undo.pop();
+    if (d.type === "draft-handle" && S.runDraftH) S.runDraftH[d.index] = null;
+    recompute();
+    S.drag = { type: "rpan", start: pos, view: { ...S.view }, moved: true, chord: true };
+    $("canvas-wrap").classList.add("panning");
     return;
   }
   if (d.type === "pinch" && pointers.size >= 2) {
@@ -1288,8 +1454,10 @@ canvas.addEventListener("pointermove", (e) => {
   }
   if (d.type === "vertex") {
     const to = snapPoint(world, { exclude: d.id });
-    // Fixed spacing: the strip can't stretch, so the point drags its neighbours along like a rope.
-    const next = d.orig.layout === "spacing" ? ropeDrag(d.orig, d.index, to)
+    if (!d.moved && near(toScreen(...to), toScreen(...d.orig.points[d.index]), 0.5)) return;
+    // Alt-drag: like a rope, the neighbours follow and every piece keeps its length. Otherwise just this point moves
+    // (pixel runs: its LEDs re-spread between their pins; path runs: the LEDs re-flow along the new curve).
+    const next = d.rope ? ropeDrag(d.orig, d.index, to)
       : { ...d.orig, points: d.orig.points.map((p, i) => (i === d.index ? to : p)) };
     replaceItem(next);
     d.moved = true;
@@ -1298,9 +1466,7 @@ canvas.addEventListener("pointermove", (e) => {
     return;
   }
   if (d.type === "handle") {
-    let next = setHandle(d.orig, d.index, d.side, snapPoint(world, { exclude: d.id }), { corner: e.altKey });
-    if (next.layout === "spacing") next = setPathLength(next, fixedLength(next)); // the tail grows or trims
-    replaceItem(next);
+    replaceItem(setHandle(d.orig, d.index, d.side, snapPoint(world, { exclude: d.id }), { corner: e.altKey }));
     d.moved = true;
     recompute();
     draw();
@@ -1392,6 +1558,16 @@ function endDrag(e) {
   if (d.type === "pinch" && pointers.size) return;
   S.drag = null;
   $("canvas-wrap").classList.remove("panning");
+  if (d.type === "rpan") {
+    if (!d.moved && !d.chord) openMenu(eventPos(e));
+    return;
+  }
+  if (d.type === "vertex" && d.rope && !d.moved) { // Alt-click a point: remove it (a run keeps at least 2)
+    const it = S.items.find((i) => i.id === d.id);
+    if (it && it.points.length > 2) { replaceItem(removePoint(it, d.index)); S.vertex = null; commit(); }
+    else S.undo.pop();
+    return;
+  }
   if (d.type === "box") {
     const x0 = Math.min(d.a[0], d.b[0]), x1 = Math.max(d.a[0], d.b[0]);
     const y0 = Math.min(d.a[1], d.b[1]), y1 = Math.max(d.a[1], d.b[1]);
@@ -1446,12 +1622,20 @@ function updateReadout(world) {
     const item = draftItem(points, handles);
     const spec = draftSpec();
     text += ` · run ${fmt(pathLength(flatten(points, handles)))} cm`;
-    if (item && spec.layout === "spacing" && spec.fixedCount) {
-      const placed = Math.min(spec.fixedCount, fitCount(pathLength(flatten(points, handles)), spec.spacing));
-      text += `, ${placed} of ${spec.fixedCount} LEDs placed from #${item.start}`;
-    } else if (item) text += `, ${item.count} LEDs from #${item.start}`;
+    if (item) text += `, ${item.count} LEDs from #${item.start}`;
+    if (item && spec.layout === "spacing") text += ` · ${stripFit(item)}`;
   }
   el.textContent = text;
+}
+
+/** How a path run's strip fits its curve, in words: "fits", "slack 12 cm", "short by 46 cm (14 LEDs off the end)". */
+function stripFit(item) {
+  const L = runLength(item), need = fixedLength(item);
+  const gap = L - need;
+  if (Math.abs(gap) < Math.max(0.5, item.spacing / 4)) return "strip fits the path";
+  if (gap > 0) return `slack ${fmt(gap)} cm`;
+  const off = expandItem(item).leds.filter((l) => l.off).length;
+  return `short by ${fmt(-gap)} cm (${off} LED${off === 1 ? "" : "s"} off the end)`;
 }
 
 function updateHover(pos) {
@@ -1474,7 +1658,14 @@ function typing(e) {
 
 document.addEventListener("keydown", (e) => {
   if (e.key === " " && !typing(e)) { spaceDown = true; e.preventDefault(); return; }
+  if (S.menu && e.key === "Escape") { e.preventDefault(); closeMenu(); return; }
   if (typing(e) || !S.plane) return;
+  if (S.nudge) { // while nudging, the arrows only nudge
+    if (e.key === "ArrowLeft" || e.key === "ArrowDown") { e.preventDefault(); moveNudge(e.shiftKey ? -5 : -1); return; }
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") { e.preventDefault(); moveNudge(e.shiftKey ? 5 : 1); return; }
+    if (e.key === "Enter") { e.preventDefault(); commitNudge(e.shiftKey); return; }
+    if (e.key === "Escape") { e.preventDefault(); endNudge(); return; }
+  }
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
   if (mod && key === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
@@ -1509,12 +1700,226 @@ document.addEventListener("keydown", (e) => {
   const tools = { v: "select", l: "led", p: "run", g: "guide" };
   if (tools[key]) { setTool(tools[key]); return; }
   if (key === "r" && S.selection.size) { reverseSelection(); return; }
+  if (key === "i" && S.selection.size) {
+    const runs = selected().filter((i) => i.kind === "run").map((i) => i.id);
+    if (runs.length) setIndicatorMode(runs, !runs.every((id) => S.ind.has(id)));
+    return;
+  }
   if (key === "h" && S.selection.size) { identify([...S.selection], 5); return; }
   if (key === "0") { fitView(); return; }
   if (key === "+" || key === "=") { const r = canvas.getBoundingClientRect(); zoomAt(r.width / 2, r.height / 2, 1.25); return; }
   if (key === "-") { const r = canvas.getBoundingClientRect(); zoomAt(r.width / 2, r.height / 2, 0.8); }
 });
 document.addEventListener("keyup", (e) => { if (e.key === " ") spaceDown = false; });
+
+// ---------- context menu (right-click) ----------
+
+function closeMenu() {
+  if (!S.menu) return;
+  S.menu.remove();
+  S.menu = null;
+}
+
+/** What's under the pointer, most specific first: a run point, an indicator, an LED, a run's line, or nothing. */
+function menuContext(pos) {
+  const world = toWorld(...pos);
+  const v = hitAnyVertex(...pos);
+  // the selected run's points win (they're drawn); otherwise an indicator beats the point it may sit on
+  if (v && S.selection.has(v.item.id) && S.selection.size === 1) return { kind: "point", item: v.item, index: v.index, world };
+  const l = hitLed(...pos);
+  const marks = l?.item.kind === "run" && S.ind.has(l.item.id) ? indicatorMarks(l.item) : null;
+  if (l && marks?.has(l.led.index)) return { kind: "indicator", item: l.item, led: l.led, mark: marks.get(l.led.index), world };
+  if (v) return { kind: "point", item: v.item, index: v.index, world };
+  if (l) return { kind: "led", item: l.item, led: l.led, world };
+  const hit = hitItem(...pos);
+  if (hit) return { kind: hit.kind === "run" ? "line" : "led", item: hit, world, led: hit.kind === "led" ? { index: hit.index, k: 0, x: hit.x, y: hit.y } : null };
+  const sel = selected();
+  return { kind: "canvas", item: sel.length === 1 ? sel[0] : null, world };
+}
+
+/** Apply a change to one run as one undoable edit. */
+function editRun(item, f) {
+  const cur = S.items.find((i) => i.id === item.id);
+  if (!cur) return;
+  const next = f(cur);
+  if (!next || next === cur) return;
+  if (next.error) { banner(next.error, "err", 5000); return; }
+  checkpoint();
+  replaceItem(next.item || next);
+  commit();
+}
+
+function menuEntries(c) {
+  const out = [];
+  const it = c.item;
+  const run = it?.kind === "run" ? it : null;
+  const name = it ? S.targets.get(it.target)?.name || it.target : "";
+  if (c.kind === "point") {
+    const pins = isPixel(run) ? pinsOf(run) : null;
+    const k = pins?.[c.index] ?? null;
+    const h = run.handles?.[c.index];
+    const mode = h ? h.mode || "smooth" : "straight";
+    const end = c.index === 0 || c.index === run.points.length - 1;
+    out.push({ head: `Point ${c.index}${k !== null ? ` · LED #${indexOfK(run, k)}` : ""} · ${name}` });
+    out.push({ row: "Curve", items: [
+      { label: "Smooth", on: mode === "smooth", title: "Handles stay in line, each keeps its length", run: () => editRun(run, (r) => setHandleMode(r, c.index, "smooth")) },
+      { label: "Symmetric", on: mode === "symmetric", title: "Handles mirror each other exactly", run: () => editRun(run, (r) => setHandleMode(r, c.index, "symmetric")) },
+      { label: "Corner", on: mode === "corner", title: "Each handle moves on its own", run: () => editRun(run, (r) => setHandleMode(r, c.index, "corner")) },
+      { label: "Straight", on: mode === "straight", title: "No handles", run: () => editRun(run, (r) => clearHandles(r, c.index)) },
+    ] });
+    if (pins) {
+      out.push({ input: { label: "Pin to LED #", type: "number", value: k === null ? "" : indexOfK(run, k), disabled: end,
+        title: end ? "The ends are always the run's first and last LED" : "The LED that really sits on this point (empty: unpin)",
+        apply: (v) => editRun(run, (r) => setPin(r.layout === "pixel" ? r : toPixel(r), c.index, v === "" ? null : kOfIndex(r, Number(v)))) } });
+    } else {
+      const d = knotDistances(run)[c.index];
+      const kk = Math.round((d - (run.offset || 0)) / run.spacing);
+      out.push({ label: `LED ≈ #${kk >= 0 && kk < run.count ? indexOfK(run, kk) : "–"} sits here`, disabled: true, title: "Path runs: switch to Pixel to pin LEDs to points" });
+    }
+    out.push({ label: "Delete point", disabled: run.points.length <= 2, run: () => editRun(run, (r) => removePoint(r, c.index)) });
+    out.push({ label: "Split run here", disabled: end, run: () => splitAt(run, c.index) });
+    out.push({ label: "Reverse run direction", run: () => editRun(run, (r) => ({ ...r, reverse: !r.reverse })) });
+  } else if (c.kind === "indicator") {
+    const m = c.mark;
+    out.push({ head: `Indicator LED #${c.led.index}${m.label ? ` · ${m.label}` : ""}` });
+    out.push({ label: "Nudge indicator…", title: "Arrow keys move the lit LED down/up the strand until it sits on this spot", run: () => startNudge(run, c.led.index) });
+    if (m.custom >= 0) {
+      out.push({ input: { label: "Color", type: "color", value: m.color,
+        apply: (v) => updateIndicators(run, (ind) => { ind.custom[m.custom] = { ...ind.custom[m.custom], color: v }; }) } });
+      out.push({ input: { label: "Label", type: "text", value: m.label || "",
+        apply: (v) => updateIndicators(run, (ind) => { const x = { ...ind.custom[m.custom] }; if (v.trim()) x.label = v.trim(); else delete x.label; ind.custom[m.custom] = x; }) } });
+    } else {
+      out.push({ label: "Make it a custom indicator", title: "Its own color and label", run: () => addIndicator(run, c.led.index, m.color) });
+    }
+    out.push({ label: "Pin here", disabled: !isPixel(run), title: isPixel(run) ? "Add a pinned point at this LED" : "Pixel layout only", run: () => pinLedHere(run, c.led) });
+    if (m.custom >= 0) out.push({ label: "Remove indicator", run: () => updateIndicators(run, (ind) => ind.custom.splice(m.custom, 1)) });
+  } else if (c.kind === "led") {
+    out.push({ head: `LED #${c.led.index} · ${name}` });
+    if (run) {
+      out.push({ label: "Add indicator", run: () => addIndicator(run, c.led.index) });
+      out.push({ label: "Pin this LED here", disabled: !isPixel(run), title: isPixel(run) ? "Add a pinned point at this LED, then drag it" : "Pixel layout only", run: () => pinLedHere(run, c.led) });
+    }
+    out.push({ label: "Light it up", run: () => { S.lastHighlight = 0; identify([it.id], 3, [c.led.index]); } });
+  } else if (c.kind === "line") {
+    const seg = nearestRunSegment(run, c.world);
+    out.push({ head: `Run · ${name}` });
+    out.push({ label: "Add point here", run: () => editRun(run, (r) => insertPoint(r, seg.index, c.world, snapPoint(c.world, { exclude: r.id }))) });
+    out.push({ label: "Add indicator at nearest LED", run: () => {
+      const led = expandItem(run).leds.reduce((a, b) => (dist([a.x, a.y], c.world) <= dist([b.x, b.y], c.world) ? a : b));
+      addIndicator(run, led.index);
+    } });
+    const curved = !!(run.handles?.[seg.index]?.out || run.handles?.[seg.index + 1]?.in);
+    out.push({ label: "Straighten this segment", disabled: !curved, run: () => editRun(run, (r) => straightenSegment(r, seg.index)) });
+  }
+  if (run) {
+    out.push({ sep: true });
+    out.push({ label: "Indicator mode", on: S.ind.has(run.id), check: true, title: "I", run: () => setIndicatorMode([run.id], !S.ind.has(run.id)) });
+    const every = everyOf(run);
+    out.push({ row: "Every", items: [
+      ...[5, 10, 20].map((n) => ({ label: String(n), on: every === n, run: () => { if (!S.ind.has(run.id)) setIndicatorMode([run.id], true); updateIndicators(run, (ind) => { ind.every = n; }); } })),
+      { label: "off", on: every === 0, run: () => updateIndicators(run, (ind) => { ind.every = 0; }) },
+    ], input: { type: "number", value: every, title: "Custom N", apply: (v) => updateIndicators(run, (ind) => { ind.every = Math.max(0, Math.round(Number(v) || 0)); }) } });
+    out.push({ row: "Layout", items: [
+      { label: "Pixel", on: isPixel(run), run: () => editRun(run, (r) => (isPixel(r) ? r : toPixel(r))) },
+      { label: "Path", on: run.layout === "spacing", run: () => editRun(run, (r) => (r.layout === "spacing" ? r : toFixedSpacing(r))) },
+    ] });
+    if (run.layout === "spacing") {
+      out.push({ row: "Match strip length", items: [
+        { label: "↔", title: "Stretch sideways", run: () => matchStripLength(run, "x") },
+        { label: "↕", title: "Stretch up and down", run: () => matchStripLength(run, "y") },
+        { label: "Both", run: () => matchStripLength(run, "both") },
+      ] });
+      out.push({ label: stripFit(run), disabled: true });
+    }
+  }
+  if (out.length) out.push({ sep: true });
+  out.push({ label: "Fit view", title: "0", run: () => fitView() });
+  return out;
+}
+
+function pinLedHere(run, led) {
+  editRun(run, (r) => pinAtDistance(r, led.k, ledDistance(r, led.k)));
+  S.selection = new Set([run.id]);
+  renderInspector();
+}
+
+function splitAt(run, index) {
+  const parts = splitRun(run, index, newId);
+  if (!parts) { banner("Nothing to split there: one side would have no LEDs.", "err", 4000); return; }
+  checkpoint();
+  const at = S.items.findIndex((i) => i.id === run.id);
+  S.items = [...S.items.slice(0, at), ...parts, ...S.items.slice(at + 1)];
+  if (S.ind.delete(run.id)) parts.forEach((p) => S.ind.add(p.id));
+  S.selection = new Set([parts[0].id]);
+  S.vertex = null;
+  commit();
+  banner(`Split into LEDs #${Math.min(parts[0].start, parts[1].start)}… and #${Math.max(parts[0].start, parts[1].start)}…`, "ok", 3000);
+}
+
+function openMenu(pos) {
+  closeMenu();
+  if (!S.plane) return;
+  const c = menuContext(pos);
+  if (c.item && c.kind !== "canvas" && !S.selection.has(c.item.id)) { S.selection = new Set([c.item.id]); S.vertex = null; }
+  if (c.kind === "point") S.vertex = { id: c.item.id, index: c.index };
+  renderInspector();
+  draw();
+  const el = document.createElement("div");
+  el.className = "pl-menu";
+  el.setAttribute("role", "menu");
+  const act = (f) => () => { closeMenu(); f(); };
+  const button = (e) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", e.check ? "menuitemcheckbox" : "menuitem");
+    if (e.check) b.setAttribute("aria-checked", String(!!e.on));
+    b.className = e.on ? "on" : "";
+    b.textContent = (e.check ? (e.on ? "✓ " : "  ") : "") + e.label;
+    if (e.title) b.title = e.title;
+    b.disabled = !!e.disabled || !e.run;
+    if (e.run) b.addEventListener("click", act(e.run));
+    return b;
+  };
+  const input = (spec) => {
+    const inp = document.createElement("input");
+    inp.type = spec.type;
+    inp.value = spec.value ?? "";
+    if (spec.title) inp.title = spec.title;
+    if (spec.disabled) inp.disabled = true;
+    if (spec.type === "number") { inp.step = "1"; inp.min = "0"; }
+    const apply = () => { const v = inp.value; closeMenu(); spec.apply(v); };
+    if (spec.type === "color") inp.addEventListener("change", apply);
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); apply(); } if (e.key === "Escape") closeMenu(); });
+    return inp;
+  };
+  for (const e of menuEntries(c)) {
+    if (e.sep) { el.appendChild(Object.assign(document.createElement("div"), { className: "sep" })); continue; }
+    if (e.head) { el.appendChild(Object.assign(document.createElement("div"), { className: "head", textContent: e.head })); continue; }
+    if (e.row || e.input) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const label = e.row || e.input.label;
+      if (label) row.appendChild(Object.assign(document.createElement("span"), { textContent: label }));
+      for (const sub of e.items || []) row.appendChild(button(sub));
+      const spec = e.row ? e.input : e.input;
+      if (spec) row.appendChild(input(spec));
+      el.appendChild(row);
+      continue;
+    }
+    el.appendChild(button(e));
+  }
+  document.body.appendChild(el);
+  const r = canvas.getBoundingClientRect();
+  const w = el.offsetWidth, h = el.offsetHeight;
+  el.style.left = `${Math.max(4, Math.min(window.innerWidth - w - 4, r.left + pos[0] + 2))}px`;
+  el.style.top = `${Math.max(4, Math.min(window.innerHeight - h - 4, r.top + pos[1] + 2))}px`;
+  S.menu = el;
+  el.querySelector("button:not([disabled])")?.focus({ preventScroll: true });
+}
+
+document.addEventListener("pointerdown", (e) => { if (S.menu && !S.menu.contains(e.target)) closeMenu(); }, true);
+window.addEventListener("blur", closeMenu);
+window.addEventListener("resize", closeMenu);
 
 // ---------- item operations ----------
 
@@ -1597,22 +2002,187 @@ function updateSelection(patch) {
 
 // ---------- identify on the real strips ----------
 
-async function identify(itemIds, seconds = 2.5) {
+async function identify(itemIds, seconds = 2.5, only = null) {
   if (!S.plane || !itemIds.length) return;
   const now = Date.now();
   if (now - S.lastHighlight < 400) return;
   S.lastHighlight = now;
   try {
-    // Unsaved items aren't on the server yet: send their LEDs directly.
+    // Unsaved items aren't on the server yet: send their LEDs directly. `only`: just these LED indices.
     const leds = [];
     for (const id of itemIds) {
       const item = S.items.find((i) => i.id === id);
-      if (item) for (const led of expandItem(item).leds) leds.push([item.target, led.index]);
+      if (item) for (const led of expandItem(item).leds) if (!only || only.includes(led.index)) leds.push([item.target, led.index, "#ffffff"]);
     }
-    if (leds.length) await api("POST", `/planes/${encodeURIComponent(S.plane.id)}/highlight`, { leds, seconds });
+    if (!leds.length) return;
+    // Indicators stay lit alongside; they come back on their own once the identify is over.
+    await api("POST", `/planes/${encodeURIComponent(S.plane.id)}/highlight`, { leds: [...indicatorLeds(), ...leds], seconds });
+    if (indicatorsLive()) { clearTimeout(identify.t); identify.t = setTimeout(() => refreshIndicators(0), seconds * 1000 + 100); }
   } catch (e) {
     banner(`Couldn't light it up: ${e.message}`, "err", 3000);
   }
+}
+
+// ---------- indicators ----------
+
+const RGB = ["#ff0000", "#00ff00", "#0000ff"];
+const DEFAULT_EVERY = 10;
+const IND_SECONDS = 30; // each push lights them this long; the editor re-sends every 20 s while they're on
+let indPush = null, indKeep = null, indOnStrip = false;
+
+const everyOf = (item) => item.indicators?.every ?? DEFAULT_EVERY;
+
+/** A run's indicators by LED index: every Nth (R, G, B in turn) and its custom ones (which win). */
+function indicatorMarks(item) {
+  const out = new Map();
+  const every = everyOf(item);
+  const lo = item.start, hi = item.start + item.count - 1;
+  if (every > 0) {
+    for (let i = Math.ceil(lo / every) * every; i <= hi; i += every) out.set(i, { color: RGB[(i / every) % 3], custom: -1 });
+  }
+  (item.indicators?.custom || []).forEach((c, idx) => out.set(c.index, { color: c.color, label: c.label, custom: idx }));
+  return out;
+}
+
+const indicatorsLive = () => S.ind.size > 0 || !!S.nudge;
+
+/** What the strips show while indicators are on: [target, index, color] for every indicator of every run in
+ *  indicator mode, the nudged one moved to where it's being nudged. */
+function indicatorLeds() {
+  const out = [];
+  for (const item of S.items) {
+    if (item.kind !== "run" || item.hidden || (!S.ind.has(item.id) && S.nudge?.id !== item.id)) continue;
+    const marks = S.ind.has(item.id) ? indicatorMarks(item) : new Map();
+    if (S.nudge?.id === item.id) { marks.delete(S.nudge.index0); marks.set(S.nudge.index, { color: S.nudge.color }); }
+    for (const [index, m] of marks) if (index >= item.start && index < item.start + item.count) out.push([item.target, index, m.color]);
+  }
+  return out;
+}
+
+function refreshIndicators(delay = 150) {
+  clearTimeout(indPush);
+  indPush = setTimeout(pushIndicators, delay);
+}
+
+async function pushIndicators() {
+  if (!S.plane) return;
+  const leds = indicatorLeds();
+  const path = `/planes/${encodeURIComponent(S.plane.id)}/highlight`;
+  try {
+    if (!leds.length) {
+      if (indKeep) { clearInterval(indKeep); indKeep = null; }
+      if (indOnStrip) { indOnStrip = false; await api("DELETE", path); }
+      return;
+    }
+    await api("POST", path, { leds, seconds: IND_SECONDS });
+    indOnStrip = true;
+    if (!indKeep) indKeep = setInterval(() => refreshIndicators(0), 20000);
+  } catch (e) {
+    banner(`Couldn't show the indicators: ${e.message}`, "err", 3000);
+  }
+}
+
+function setIndicatorMode(ids, on) {
+  for (const id of ids) on ? S.ind.add(id) : S.ind.delete(id);
+  savePrefs();
+  refreshIndicators(0);
+  renderInspector();
+  draw();
+}
+
+/** Change a run's indicator settings (saved with the run). */
+function updateIndicators(item, change) {
+  const ind = { every: everyOf(item), custom: [...(item.indicators?.custom || [])] };
+  change(ind);
+  updateItem(item.id, { indicators: ind });
+  refreshIndicators();
+}
+
+function addIndicator(item, index, color = "#ffffff") {
+  if (!S.ind.has(item.id)) setIndicatorMode([item.id], true);
+  if ((item.indicators?.custom || []).some((c) => c.index === index)) return;
+  updateIndicators(item, (ind) => ind.custom.push({ index, color }));
+}
+
+// ---------- nudge: find which real LED sits on a spot ----------
+
+let nudgePulse = null;
+
+function startNudge(item, index) {
+  endNudge(false);
+  const k0 = kOfIndex(item, index);
+  const led = expandItem(item).leds.find((l) => l.index === index);
+  if (!led) return;
+  const mark = indicatorMarks(item).get(index);
+  S.nudge = { id: item.id, index0: index, index, k0, d: ledDistance(item, k0), pos: [led.x, led.y],
+              color: mark?.color || "#ffffff", custom: mark?.custom ?? -1 };
+  S.selection = new Set([item.id]);
+  nudgePulse = setInterval(draw, 60);
+  renderNudge();
+  refreshIndicators(0);
+  canvas.focus();
+  renderInspector();
+}
+
+function moveNudge(delta) {
+  const n = S.nudge, item = S.items.find((i) => i.id === n?.id);
+  if (!item) return;
+  n.index = Math.max(item.start, Math.min(item.start + item.count - 1, n.index + delta));
+  renderNudge();
+  refreshIndicators(0);
+  draw();
+}
+
+function endNudge(redraw = true) {
+  if (!S.nudge) return;
+  S.nudge = null;
+  clearInterval(nudgePulse);
+  renderNudge();
+  if (redraw) { refreshIndicators(0); draw(); }
+}
+
+/** Enter: LED n.index really sits on the spot. Pixel runs pin it there; path runs shift their offset (Shift: change
+ *  the spacing instead, keeping LED 0 where it is). A custom indicator follows the LED. */
+function commitNudge(changeSpacing) {
+  const n = S.nudge, item = S.items.find((i) => i.id === n?.id);
+  if (!item) { endNudge(); return; }
+  if (n.index === n.index0) { endNudge(); return; }
+  const k = kOfIndex(item, n.index);
+  let next;
+  if (isPixel(item)) {
+    const res = pinAtDistance(item, k, n.d);
+    if (res.error) { banner(res.error, "err", 5000); return; }
+    next = res.item;
+  } else if (changeSpacing) {
+    const off = item.offset || 0;
+    if (k <= 0 || n.d - off <= 0) { banner("Fixing the spacing needs an LED after the strip's first one.", "err", 4000); return; }
+    next = { ...item, spacing: Math.round(((n.d - off) / k) * 10000) / 10000 };
+  } else {
+    next = { ...item, offset: Math.round((n.d - k * item.spacing) * 1000) / 1000 };
+  }
+  if (n.custom >= 0 && next.indicators?.custom?.[n.custom]) {
+    const custom = next.indicators.custom.map((c, i) => (i === n.custom ? { ...c, index: n.index } : c));
+    next = { ...next, indicators: { ...next.indicators, custom } };
+  }
+  checkpoint();
+  replaceItem(next);
+  endNudge(false);
+  commit();
+  refreshIndicators(0);
+  banner(isPixel(item) ? `LED #${n.index} is pinned to that spot now.` : changeSpacing ? `Spacing is ${next.spacing} cm now.` : `Offset is ${next.offset} cm now.`, "ok", 3000);
+}
+
+function renderNudge() {
+  const el = $("nudge-pill");
+  const n = S.nudge;
+  el.hidden = !n;
+  if (!n) return;
+  const item = S.items.find((i) => i.id === n.id);
+  const path = item && !isPixel(item);
+  el.innerHTML = `Nudging <b>LED #${n.index}</b>${n.index !== n.index0 ? ` (was #${n.index0})` : ""} ·
+    <span class="kbd">←</span> <span class="kbd">→</span> down / up the strand (<span class="kbd">Shift</span> 5) ·
+    <span class="kbd">Enter</span> ${path ? "it's this one (moves the offset)" : "pin it here"}${path ? ` · <span class="kbd">Shift+Enter</span> fix the spacing instead` : ""} ·
+    <span class="kbd">Esc</span> cancel`;
 }
 
 // ---------- inspector ----------
@@ -1656,38 +2226,68 @@ function itemInspector(item) {
   } else {
     const len = runLength(item);
     const fixed = item.layout === "spacing";
+    const pins = fixed ? null : pinsOf(item);
     html += `<div class="pair">${field("Start #", numInput("start", item.start, 'min="0" step="1"'))}${field("Count", numInput("count", item.count, 'min="1" step="1"'))}</div>`;
     html += `<div class="f"><span>Layout</span><div class="seg seg-small" role="group" aria-label="Layout">
-      <button type="button" data-layout="fit" class="${fixed ? "" : "on"}" title="Spread the LEDs evenly over the whole path, however long it is">Fit</button>
-      <button type="button" data-layout="spacing" class="${fixed ? "on" : ""}" title="The strip keeps its LED spacing: the path is exactly as long as the strip, and dragging pulls it like a rope">Fixed spacing</button></div></div>`;
+      <button type="button" data-layout="pixel" class="${fixed ? "" : "on"}" title="The LEDs decide: pin points to the LEDs that really sit there; the LEDs in between spread evenly">Pixel</button>
+      <button type="button" data-layout="spacing" class="${fixed ? "on" : ""}" title="The curve decides: the LEDs sit a fixed spacing apart along it, however you shape it">Path</button></div></div>`;
     if (fixed) {
-      html += `<div class="pair">${field("Spacing (cm)", numInput("spacing", item.spacing, 'min="0.01"'))}${field("Offset", numInput("offset", item.offset || 0, 'min="0"'))}</div>`;
+      html += `<div class="pair">${field("Spacing (cm)", numInput("spacing", item.spacing, 'min="0.01"'))}${field("Offset", numInput("offset", item.offset || 0))}</div>`;
+      html += `<p class="hint">Path ${fmt(len)} cm · strip ${fmt(fixedLength(item))} cm · <b>${esc(stripFit(item))}</b> · LEDs #${item.start}–#${item.start + item.count - 1}</p>`;
+      html += `<div class="actions"><span class="hint">Match strip length:</span>
+        <button type="button" class="btn btn-small" data-match="x" title="Stretch it sideways until the path is as long as the strip">↔</button>
+        <button type="button" class="btn btn-small" data-match="y" title="Stretch it up and down (deeper wiggles) until the path is as long as the strip">↕</button>
+        <button type="button" class="btn btn-small" data-match="both" title="Scale it both ways until the path is as long as the strip">Both</button></div>`;
+    } else {
+      const pinned = pins.filter((k) => k !== null).length;
+      html += `<p class="hint">Path ${fmt(len)} cm · ${fmt(item.count > 1 ? len / (item.count - 1) : 0, 2)} cm apart on average · ${pinned} pinned point${pinned === 1 ? "" : "s"} · LEDs #${item.start}–#${item.start + item.count - 1}</p>`;
     }
-    html += `<p class="hint">Path ${fmt(len)} cm${fixed ? ` (fixed at ${fmt(fixedLength(item))} cm)` : ` · ${fmt(item.count > 1 ? len / (item.count - 1) : 0, 2)} cm apart`} · LEDs #${item.start}–#${item.start + item.count - 1}${leds.overflow ? ` · <b>${item.count} at ${item.spacing} cm don't fit</b>` : ""}</p>`;
     html += field("Reverse", `<input type="checkbox" data-f="reverse" ${item.reverse ? "checked" : ""}>`);
     const v = S.vertex?.id === item.id && item.points[S.vertex.index] ? S.vertex.index : null;
-    html += `<h3>Points</h3><div class="points">` + item.points.map((p, i) => `<div class="pt${i === v ? " on" : ""}"><span class="idx" title="${item.handles?.[i] ? "curve point" : "corner"}">${i}${item.handles?.[i] ? "~" : ""}</span>
+    const last = item.points.length - 1;
+    html += `<h3>Points</h3><div class="points${pins ? " with-pins" : ""}">` + item.points.map((p, i) => `<div class="pt${i === v ? " on" : ""}"><span class="idx" title="${item.handles?.[i] ? "curve point" : "corner"}">${i}${item.handles?.[i] ? "~" : ""}</span>
       <input type="number" step="any" data-pt="${i}" data-axis="0" value="${p[0]}" aria-label="point ${i} x">
       <input type="number" step="any" data-pt="${i}" data-axis="1" value="${p[1]}" aria-label="point ${i} y">
+      ${pins ? `<input type="number" step="1" data-pin="${i}" value="${pins[i] === null ? "" : indexOfK(item, pins[i])}" placeholder="free" aria-label="LED pinned to point ${i}" title="${i === 0 || i === last ? "The ends are always the run's first and last LED" : "The LED that really sits on this point (empty: a plain shape point)"}" ${i === 0 || i === last ? "disabled" : ""}>` : ""}
       <button type="button" class="btn btn-ghost btn-small" data-del-pt="${i}" ${item.points.length <= 2 ? "disabled" : ""} title="Remove point">×</button></div>`).join("") + `</div>`;
     if (v !== null) {
       html += `<div class="actions"><span class="hint">Point ${v}:</span>
         <button type="button" class="btn btn-small" data-act="pt-smooth" ${item.handles?.[v] ? "disabled" : ""}>Curve</button>
         <button type="button" class="btn btn-small" data-act="pt-corner" ${item.handles?.[v] ? "" : "disabled"}>Straight</button></div>`;
     }
-    html += `<p class="hint">Drag the points to move them${fixed ? " (fixed spacing: like a rope, the strip keeps its length)" : ""}, double-click the line to add one, <span class="kbd">Alt</span>-click a point to remove it.
-      Double-click a point to curve it or straighten it; drag its round handles to bend the line (<span class="kbd">Alt</span>-drag: corner, the other handle stays).</p>`;
+    html += `<p class="hint">Drag a point to move it (<span class="kbd">Alt</span>-drag: pull the run like a rope), double-click the line to add one, <span class="kbd">Alt</span>-click a point to remove it.
+      Double-click a point to curve it or straighten it; drag its round handles to bend the line. Right-click anything for more.
+      ${pins ? "Pinned points (diamonds) hold their LED: drag one and only the LEDs between its neighbouring pins re-spread." : "The LEDs re-flow along the curve as you shape it; stretch the box or use Match strip length when it's short or slack."}</p>`;
+    html += indicatorSection(item);
   }
   html += field("Label", `<input type="text" data-f="label" value="${esc(item.label || "")}" maxlength="200">`);
   html += field("Hidden", `<input type="checkbox" data-f="hidden" ${item.hidden ? "checked" : ""}>`);
   html += `<div class="actions">
     <button type="button" class="btn btn-small" data-act="identify" title="Light it on the strip (H)">Light it up</button>
-    ${item.kind === "run" ? `<button type="button" class="btn btn-small" data-act="fill" title="Count = as many as fit">Fill count</button>
+    ${item.kind === "run" ? `${item.layout === "spacing" ? `<button type="button" class="btn btn-small" data-act="fill" title="Count = as many as fit on the path">Fill count</button>` : ""}
     <button type="button" class="btn btn-small" data-act="reverse" title="R">Reverse</button>
     <button type="button" class="btn btn-small" data-act="explode" title="Turn into single LEDs">Explode</button>` : ""}
     <button type="button" class="btn btn-small" data-act="duplicate" title="Ctrl+D">Duplicate</button>
     <button type="button" class="btn btn-small btn-danger" data-act="delete" title="Delete">Delete</button></div></section>`;
   return html + warningsSection(item.id);
+}
+
+function indicatorSection(item) {
+  const on = S.ind.has(item.id);
+  const custom = item.indicators?.custom || [];
+  let html = `<h3>Indicators</h3>
+    ${field("Indicator mode", `<input type="checkbox" data-ind-on ${on ? "checked" : ""} title="Light the indicators on the canvas and on the real strip (I)">`)}
+    ${field("Every Nth LED", `<input type="number" min="0" step="1" data-ind-every value="${everyOf(item)}" title="LED 0, N, 2N… light red, green, blue in turn (0: off)">`)}`;
+  html += `<div class="ind-list">` + custom.map((c, i) => `<div class="ind-row">
+      <input type="number" min="0" step="1" data-ind-idx="${i}" value="${c.index}" aria-label="indicator LED">
+      <input type="color" data-ind-color="${i}" value="${esc(c.color)}" aria-label="indicator color">
+      <input type="text" data-ind-label="${i}" value="${esc(c.label || "")}" placeholder="label" maxlength="60" aria-label="indicator label">
+      <button type="button" class="btn btn-small" data-ind-nudge="${i}" title="Nudge it: arrows move the lit LED down/up the strand">Nudge</button>
+      <button type="button" class="btn btn-ghost btn-small" data-ind-del="${i}" title="Remove">×</button></div>`).join("") + `</div>
+    <div class="actions"><input type="number" min="0" step="1" id="ind-new" placeholder="LED #" aria-label="new indicator LED" class="ind-new">
+      <button type="button" class="btn btn-small" data-act="ind-add">Add indicator</button></div>
+    <p class="hint">Right-click an LED to add one there, or right-click an indicator to nudge it until the real lit LED sits on its spot.</p>`;
+  return html;
 }
 
 function multiInspector(sel) {
@@ -1703,7 +2303,8 @@ function multiInspector(sel) {
       <button type="button" class="btn btn-small" data-act="duplicate">Duplicate</button>
       <button type="button" class="btn btn-small btn-danger" data-act="delete">Delete</button></div>
     <p class="hint">Drag the box to move, the round knob to rotate (<span class="kbd">Shift</span>: 15° steps), the corner square to scale,
-      an edge square to stretch that way (<span class="kbd">Shift</span>: both ways). Stretching moves fixed-spacing runs but never changes their spacing.</p></section>`;
+      an edge square to stretch that way (<span class="kbd">Shift</span>: both ways). Path runs keep their spacing, so their LEDs re-flow;
+      with <b>Lock length</b> on, stretching one way squeezes the other so the path stays as long as the strip.</p></section>`;
 }
 
 function planeInspector() {
@@ -1734,8 +2335,8 @@ function planeInspector() {
   html += warningsSection(null);
   html += `<section><h3>History</h3><div class="actions"><button type="button" class="btn btn-small" data-act="history">Revisions…</button></div><div id="history-list"></div></section>`;
   html += `<section><h3>Keys</h3><p class="hint"><span class="kbd">V</span> select · <span class="kbd">L</span> LED · <span class="kbd">P</span> run · <span class="kbd">G</span> guide ·
-    <span class="kbd">Space</span>-drag or right-drag to pan · wheel to zoom · <span class="kbd">0</span> fit · arrows nudge 1 cm (<span class="kbd">Shift</span> 10) ·
-    <span class="kbd">Ctrl+D</span> duplicate · <span class="kbd">R</span> reverse · <span class="kbd">H</span> light up · <span class="kbd">Ctrl+Z</span> undo ·
+    <span class="kbd">Space</span>-drag, middle-drag, right-drag or left+right drag to pan · right-click for the menu · wheel to zoom · <span class="kbd">0</span> fit · arrows nudge 1 cm (<span class="kbd">Shift</span> 10) ·
+    <span class="kbd">Ctrl+D</span> duplicate · <span class="kbd">R</span> reverse · <span class="kbd">H</span> light up · <span class="kbd">I</span> indicators · <span class="kbd">Ctrl+Z</span> undo ·
     Guide tool: drag a corner to skew, <span class="kbd">Shift</span>-drag a corner to scale</p></section>`;
   html += `<section><div class="actions"><button type="button" class="btn btn-small btn-danger" data-act="plane-delete">Delete plane…</button></div></section>`;
   return html;
@@ -1768,13 +2369,12 @@ $("inspector").addEventListener("change", (e) => {
     if (["index", "start", "count"].includes(t.dataset.f)) v = Math.max(t.dataset.f === "count" ? 1 : 0, Math.round(v));
     if (t.dataset.f === "label" && !v) v = undefined;
     if (t.dataset.f === "hidden" && v) S.selection.delete(item.id);
-    if (item.kind === "run" && item.layout === "spacing" && ["count", "spacing", "offset"].includes(t.dataset.f)) {
-      // Fixed spacing: a longer or shorter strip grows or trims the path at its tail.
-      if (t.dataset.f === "spacing" && !(v >= 0.01)) { renderInspector(); return; }
+    if (t.dataset.f === "spacing" && !(v >= 0.01)) { renderInspector(); return; }
+    if (item.kind === "run" && t.dataset.f === "count") { // pixel runs: pins past the new end become shape points
       checkpoint();
-      const next = { ...item, [t.dataset.f]: v };
-      replaceItem(setPathLength(next, fixedLength(next)));
+      replaceItem(fixPins({ ...item, count: v }));
       commit();
+      refreshIndicators();
       return;
     }
     updateItem(item.id, { [t.dataset.f]: v });
@@ -1788,11 +2388,36 @@ $("inspector").addEventListener("change", (e) => {
     const i = Number(t.dataset.pt);
     const to = [...item.points[i]];
     to[Number(t.dataset.axis)] = r3(v);
-    replaceItem(item.layout === "spacing" ? ropeDrag(item, i, to)
-      : { ...item, points: item.points.map((p, j) => (j === i ? to : p)) });
+    replaceItem({ ...item, points: item.points.map((p, j) => (j === i ? to : p)) });
     commit();
     return;
   }
+  if (t.dataset.pin !== undefined && item) {
+    const raw = t.value.trim();
+    const res = setPin(isPixel(item) && item.layout !== "pixel" ? toPixel(item) : item, Number(t.dataset.pin), raw === "" ? null : kOfIndex(item, Number(raw)));
+    if (res.error || (raw !== "" && !Number.isFinite(Number(raw)))) { banner(res.error || "That's not an LED number.", "err", 4000); renderInspector(); return; }
+    checkpoint();
+    replaceItem(res.item);
+    commit();
+    return;
+  }
+  if (item && t.dataset.indEvery !== undefined) {
+    const n = Math.max(0, Math.round(Number(t.value) || 0));
+    updateIndicators(item, (ind) => { ind.every = n; });
+    return;
+  }
+  if (item && (t.dataset.indIdx !== undefined || t.dataset.indColor !== undefined || t.dataset.indLabel !== undefined)) {
+    const i = Number(t.dataset.indIdx ?? t.dataset.indColor ?? t.dataset.indLabel);
+    updateIndicators(item, (ind) => {
+      const c = { ...ind.custom[i] };
+      if (t.dataset.indIdx !== undefined) c.index = Math.max(0, Math.round(Number(t.value) || 0));
+      if (t.dataset.indColor !== undefined) c.color = t.value;
+      if (t.dataset.indLabel !== undefined) { if (t.value.trim()) c.label = t.value.trim(); else delete c.label; }
+      ind.custom[i] = c;
+    });
+    return;
+  }
+  if (item && t.dataset.indOn !== undefined) { setIndicatorMode([item.id], t.checked); return; }
   if (t.dataset.multi === "target" && t.value) { updateSelection({ target: t.value }); return; }
   if (t.dataset.plane) { savePlaneField(t.dataset.plane, t.type === "number" ? Number(t.value) : t.value.trim()); return; }
   if (t.dataset.guide && S.guide) {
@@ -1843,10 +2468,23 @@ $("inspector").addEventListener("click", async (e) => {
   if (lay) {
     const item = selected()[0];
     if (!item || item.kind !== "run" || item.layout === lay.dataset.layout) return;
+    const want = lay.dataset.layout;
+    if (want === "pixel" ? isPixel(item) : item.layout === "spacing") return;
     checkpoint();
-    // Fit -> Fixed keeps the current look: today's spacing becomes the strip's spacing.
-    replaceItem(lay.dataset.layout === "spacing" ? toFixedSpacing(item) : { ...item, layout: "fit" });
+    // Both ways keep the LEDs where they are: Pixel -> Path takes today's average spacing; Path -> Pixel trims the
+    // curve to the strip (or extends it straight) and pins its ends.
+    replaceItem(want === "spacing" ? toFixedSpacing(item) : toPixel(item));
     commit();
+    return;
+  }
+  const match = e.target.closest("[data-match]");
+  if (match) { matchStripLength(selected()[0], match.dataset.match); return; }
+  const indDel = e.target.closest("[data-ind-del]");
+  if (indDel) { const it = selected()[0]; updateIndicators(it, (ind) => ind.custom.splice(Number(indDel.dataset.indDel), 1)); return; }
+  const indNudge = e.target.closest("[data-ind-nudge]");
+  if (indNudge) {
+    const it = selected()[0], c = it.indicators?.custom?.[Number(indNudge.dataset.indNudge)];
+    if (c) { if (!S.ind.has(it.id)) setIndicatorMode([it.id], true); startNudge(it, c.index); }
     return;
   }
   const rev = e.target.closest("[data-restore]");
@@ -1856,9 +2494,16 @@ $("inspector").addEventListener("click", async (e) => {
   const sel = selected();
   switch (act) {
     case "identify": identify(sel.map((i) => i.id), 5); break;
+    case "ind-add": {
+      const it = sel[0], v = Math.round(Number($("ind-new")?.value));
+      if (!it || !Number.isFinite(v) || $("ind-new").value === "") break;
+      if (v < it.start || v >= it.start + it.count) { banner(`This run has LEDs #${it.start}–#${it.start + it.count - 1}.`, "err", 3000); break; }
+      addIndicator(it, v);
+      break;
+    }
     case "fill": {
       const it = sel[0];
-      updateItem(it.id, { count: fitCount(runLength(it), it.spacing, it.offset || 0), layout: "spacing" });
+      updateItem(it.id, { count: fitCount(runLength(it), it.spacing, Math.max(0, it.offset || 0)) });
       break;
     }
     case "pt-smooth":
@@ -1866,9 +2511,7 @@ $("inspector").addEventListener("click", async (e) => {
       const it = sel[0];
       if (!it || S.vertex?.id !== it.id) break;
       checkpoint();
-      let next = act === "pt-smooth" ? smoothHandles(it, S.vertex.index) : clearHandles(it, S.vertex.index);
-      if (next.layout === "spacing") next = setPathLength(next, fixedLength(next));
-      replaceItem(next);
+      replaceItem(act === "pt-smooth" ? smoothHandles(it, S.vertex.index) : clearHandles(it, S.vertex.index));
       commit();
       break;
     }
@@ -1898,6 +2541,19 @@ $("inspector").addEventListener("click", async (e) => {
     case "plane-delete": deletePlane(); break;
   }
 });
+
+function matchStripLength(item, axis) {
+  if (!item || item.layout !== "spacing") return;
+  const next = matchLength(item, axis);
+  if (!next) {
+    banner(axis === "both" ? "Couldn't match the strip length." : `Stretching ${axis === "x" ? "sideways" : "up and down"} can't make this path ${fmt(fixedLength(item))} cm long: try the other way.`, "err", 5000);
+    return;
+  }
+  checkpoint();
+  replaceItem(next);
+  commit();
+  banner(`Path is ${fmt(runLength(next))} cm now, as long as the strip.`, "ok", 3000);
+}
 
 async function savePlaneField(key, value) {
   if ((key === "width" || key === "height") && !(value >= 1)) { renderInspector(); return; }
@@ -2026,7 +2682,7 @@ $("active-target").addEventListener("change", (e) => {
   $("next-index").value = nextIndex(S.items, S.activeTarget);
   savePrefs();
 });
-for (const id of ["grid-size", "snap", "run-spacing", "run-layout"]) $(id).addEventListener("change", () => { savePrefs(); draw(); });
+for (const id of ["grid-size", "snap", "run-spacing", "run-layout", "lock-length"]) $(id).addEventListener("change", () => { savePrefs(); draw(); });
 $("undo-btn").addEventListener("click", undo);
 $("redo-btn").addEventListener("click", redo);
 $("fit-btn").addEventListener("click", fitView);
@@ -2466,6 +3122,7 @@ $("shader-toggle").addEventListener("click", () => {
 // Closing the tab gives the strips back right away (the server would anyway after 10 minutes without a heartbeat).
 window.addEventListener("pagehide", () => {
   if (S.plane && S.test) fetch(`${API}/planes/${encodeURIComponent(S.plane.id)}/test`, { method: "DELETE", keepalive: true });
+  if (S.plane && indOnStrip) fetch(`${API}/planes/${encodeURIComponent(S.plane.id)}/highlight`, { method: "DELETE", keepalive: true });
 });
 
 // ---------- AI prompt (under the editor) ----------

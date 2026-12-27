@@ -495,26 +495,31 @@ def _planes(app: Lightd, method: str, parts: list[str], body: Any, query: dict[s
             return 200, {"status": "ok", "stopped": app.runs.stop_highlight(pid)}
         if method == "POST":
             plane = store.get(pid)
-            leds: dict[Target, set[int]] = {}
+            leds: dict[Target, Any] = {}
+            default = _color(body.get("color"))
             if body.get("leds") is not None:
+                # [target, index] (in 'color') or [target, index, '#rrggbb'] (its own color: the editor's indicators)
                 try:
-                    for target, index in body["leds"]:
-                        leds.setdefault(Target.parse(target), set()).add(int(index))
-                except (TypeError, ValueError):
-                    raise ApiError(400, "Expected 'leds': [['wled_01/1', 12], ...]")
+                    for entry in body["leds"]:
+                        if not isinstance(entry, (list, tuple)) or len(entry) not in (2, 3):
+                            raise ValueError
+                        own = _color(entry[2]) if len(entry) == 3 else default
+                        leds.setdefault(Target.parse(entry[0]), {})[int(entry[1])] = own
+                except (TypeError, ValueError, TargetError):
+                    raise ApiError(400, "Expected 'leds': [['wled_01/1', 12], ['wled_01/1', 13, '#ff0000'], ...]")
             else:
                 wanted = body.get("items")
                 if wanted is not None and not isinstance(wanted, list):
                     raise ApiError(400, "'items' must be a list of item ids")
                 for d in resolve(plane)["leds"]:
                     if wanted is None or d["item"] in wanted:
-                        leds.setdefault(Target.parse(d["target"]), set()).add(d["index"])
+                        leds.setdefault(Target.parse(d["target"]), {})[d["index"]] = default
             lengths, _ = app.channel_lengths()
             leds = {t: v for t, v in leds.items() if str(t) in lengths}
             seconds = body.get("seconds", 3)
             if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0.1 <= seconds <= 30:
                 raise ApiError(400, "'seconds' must be between 0.1 and 30")
-            hl = app.runs.highlight(pid, leds, _color(body.get("color")), float(seconds))
+            hl = app.runs.highlight(pid, leds, default, float(seconds))
             return 200, hl.to_dict()
 
     if sub == "test":

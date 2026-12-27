@@ -5,9 +5,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import {
+  fixPins, insertAtDistance, isPixel, kOfIndex, indexOfK, knotDistances, ledDistance, lockedStretch, matchLength,
+  pinAtDistance, pinsOf, pointAtExt, removePoint, reversePath, setHandleMode, setPin, splitRun, straightenSegment,
+  toPixel,
   bounds, chordForLength, clampDraft, clearHandles, expandItem, explode, fitCount, fixedLength, flatten, insertPoint,
   nearestRunSegment, nearestSegment, nextIndex, pathLength, pointAt, resolveItems, ropeDrag, rotate, runLength, scale,
-  segmentLengths, setHandle, setPathLength, smoothHandles, stretch, stretchXY, toFixedSpacing, translate,
+  isCurve, segmentLengths, setHandle, setPathLength, smoothHandles, stretch, stretchXY, toFixedSpacing, translate,
 } from "../../src/wled_sequencer/static/js/plane-geom.js";
 
 const run = (o = {}) => ({ id: "r", kind: "run", target: "a/1", start: 0, count: 3, points: [[0, 0], [10, 0]],
@@ -24,10 +27,13 @@ test("spacing follows corners, like planes.py", () => {
   assert.equal(overflow, false);
 });
 
-test("spacing overflow clamps onto the last point", () => {
+test("spacing overflow carries on straight past the end (and before the start), flagged off", () => {
   const { leds, overflow } = expandItem(run({ layout: "spacing", spacing: 4, count: 4, offset: 1 }));
   assert.equal(overflow, true);
-  assert.deepEqual(leds.map((l) => l.x), [1, 5, 9, 10]);
+  assert.deepEqual(leds.map((l) => l.x), [1, 5, 9, 13]);
+  assert.deepEqual(leds.map((l) => !!l.off), [false, false, false, true]);
+  const back = expandItem(run({ layout: "spacing", spacing: 4, count: 3, offset: -4, points: [[0, 0], [0, 10]] })).leds;
+  assert.deepEqual(back.map((l) => [l.x, l.y, !!l.off]), [[0, -4, true], [0, 0, false], [0, 4, false]]);
 });
 
 test("reverse puts the start index at the end of the path", () => {
@@ -114,15 +120,15 @@ test("transforms carry handles along", () => {
   assert.ok(b.y1 > 10 && b.y0 < -10, "bounds follow the curve, not just the points");
 });
 
-test("stretch: LEDs and fit runs scale on one axis, fixed-spacing runs keep their shape and move", () => {
+test("stretch: everything scales on one axis, path runs keep their spacing", () => {
   const fit = run({ points: [[10, 0], [20, 10]] });
   assert.deepEqual(stretch(fit, "x", 0, 2).points, [[20, 0], [40, 10]]);
   assert.deepEqual(stretch(fit, "y", 10, 3).points, [[10, -20], [20, 10]]);
   const led = stretch({ kind: "led", x: 4, y: 7 }, "x", 2, 1.5);
   assert.deepEqual([led.x, led.y], [5, 7]);
   const fixed = run({ layout: "spacing", spacing: 2, points: [[10, 0], [20, 0]] });
-  const moved = stretch(fixed, "x", 0, 2); // centre 15 -> 30, shape unchanged
-  assert.deepEqual(moved.points, [[25, 0], [35, 0]]);
+  const moved = stretch(fixed, "x", 0, 2); // the path stretches, the strip doesn't
+  assert.deepEqual(moved.points, [[20, 0], [40, 0]]);
   assert.equal(moved.spacing, 2);
   const uni = stretchXY(curve(), [0, 0], 2, 2);
   assert.deepEqual(uni.handles[0].out, [60, 80]);
@@ -196,4 +202,121 @@ test("fit -> fixed keeps the look; fixedLength; draft clamp", () => {
   close(pathLength(flatten([...curved, cc], [...hs, null])), 25, 1e-3, "a curve leaving the last point counts");
   assert.deepEqual(clampDraft([[0, 0], [10, 0]], [12, 0], 15), [12, 0]);
   assert.deepEqual(clampDraft([[0, 0], [10, 0]], [12, 0], 9), [10, 0]);
+});
+
+// ---------- pixel runs, path tools, indicators' geometry ----------
+
+const wave = (o = {}) => run({ layout: "spacing", spacing: 3.33, count: 60, points: [[0, 50], [50, 50], [100, 50], [150, 50]],
+  handles: [{ in: null, out: [15, -30] }, { in: [-15, 30], out: [15, -30] }, { in: [-15, -30], out: [15, 30] }, { in: [-15, 30], out: null }], ...o });
+
+test("pixel: pins place LEDs, the rest spread between pins by curve length", () => {
+  const px = run({ layout: "pixel", count: 6, points: [[0, 0], [10, 0], [10, 20]], pins: [0, 1, 5] });
+  assert.deepEqual(expandItem(px).leds.map((l) => [l.x, l.y]), [[0, 0], [10, 0], [10, 5], [10, 10], [10, 15], [10, 20]]);
+  assert.deepEqual(pinsOf(run({ layout: "pixel", count: 9, points: [[0, 0], [1, 0], [2, 0]] })), [0, null, 8]);
+  assert.equal(isPixel(run({ layout: "fit" })), true);
+  assert.equal(isPixel(run({ layout: "spacing" })), false);
+  const fit = run({ layout: "fit", count: 7, points: [[0, 0], [10, 0], [10, 20]] });
+  assert.deepEqual(expandItem({ ...fit, layout: "pixel" }).leds, expandItem(fit).leds);
+});
+
+test("index <-> k follows reverse", () => {
+  const r = run({ start: 10, count: 5, reverse: true });
+  assert.equal(indexOfK(r, 0), 14);
+  assert.equal(kOfIndex(r, 14), 0);
+  assert.equal(kOfIndex(run({ start: 10 }), 12), 2);
+});
+
+test("toPixel keeps every LED where it was (path run trimmed to its LEDs)", () => {
+  for (const it of [wave(), wave({ offset: 7 }), wave({ count: 80 }), wave({ offset: -5, count: 50 }), run({ count: 5 })]) {
+    const before = expandItem(it).leds, after = expandItem(toPixel(it)).leds;
+    assert.equal(toPixel(it).layout, "pixel");
+    // within the flattening tolerance: a trimmed curve is re-flattened with its own steps
+    before.forEach((l, i) => { assert.ok(Math.hypot(l.x - after[i].x, l.y - after[i].y) < 0.5, `${i}: ${l.x},${l.y} vs ${after[i].x},${after[i].y}`); });
+  }
+});
+
+test("reversePath walks the same curve the other way", () => {
+  const w = wave();
+  const r = reversePath(w);
+  assert.ok(Math.abs(runLength(r) - runLength(w)) < 1e-6);
+  assert.deepEqual(reversePath(r), w);
+});
+
+test("insertAtDistance puts a point exactly that far along, shape kept", () => {
+  const w = wave();
+  const { item, index } = insertAtDistance(w, 57.3);
+  assert.ok(Math.abs(knotDistances(item)[index] - 57.3) < 0.02, String(knotDistances(item)[index]));
+  assert.ok(Math.abs(runLength(item) - runLength(w)) < 0.02);
+  assert.equal(insertAtDistance(w, knotDistances(w)[2]).index, 2); // a point already there is reused
+});
+
+test("setPin / pinAtDistance: increasing pins only; pinning moves the LED to the spot", () => {
+  const px = toPixel(wave());
+  const d = ledDistance(px, 20) + 6; // put LED 20 six cm further along
+  const res = pinAtDistance(px, 20, d);
+  assert.ok(!res.error);
+  const leds = expandItem(res.item).leds;
+  const spot = res.item.points[res.index], want = pointAtExt(flatten(px.points, px.handles), d);
+  assert.ok(Math.hypot(leds[20].x - spot[0], leds[20].y - spot[1]) < 1e-6, "LED 20 sits on its pinned point");
+  assert.ok(Math.hypot(spot[0] - want[0], spot[1] - want[1]) < 0.5, "and that point is d cm along the old curve");
+  assert.ok(setPin(res.item, res.index, 70).error, "past the end pin");
+  const p2 = setPin(px, 1, 10).item;
+  assert.ok(setPin(p2, 2, 5).error, "pins must increase");
+  assert.ok(setPin(px, 0, 3).error, "ends are fixed");
+  assert.deepEqual(fixPins({ ...p2, count: 8 }).pins, [0, null, null, 7]); // a shorter run drops pins off its end
+});
+
+test("removePoint takes the pin with it", () => {
+  const px = setPin(toPixel(wave()), 1, 15).item;
+  assert.deepEqual(removePoint(px, 1).pins, [0, null, 59]);
+});
+
+test("matchLength stretches one axis until the path is as long as the strip", () => {
+  const w = wave({ spacing: 4 }); // strip 236 cm, path shorter
+  assert.ok(runLength(w) < 236);
+  const m = matchLength(w, "y");
+  assert.ok(Math.abs(runLength(m) - 236) < 0.05, String(runLength(m)));
+  const b0 = bounds([w]), b1 = bounds([m]);
+  assert.ok(Math.abs(b1.x1 - b1.x0 - (b0.x1 - b0.x0)) < 1e-6, "x untouched");
+  assert.equal(matchLength(w, "y", 10), null, "can't get shorter than the span");
+  assert.ok(Math.abs(runLength(matchLength(w, "both")) - 236) < 0.05);
+});
+
+test("lockedStretch keeps the strip length: taller means narrower", () => {
+  const w = wave({ spacing: 3 });
+  const L = fixedLength(w);
+  const fit = matchLength(w, "x", L);
+  const t = lockedStretch(fit, "y", 50, 1.4);
+  assert.ok(Math.abs(runLength(t) - L) < 0.05);
+  const b0 = bounds([fit]), b1 = bounds([t]);
+  assert.ok(b1.y1 - b1.y0 > b0.y1 - b0.y0 && b1.x1 - b1.x0 < b0.x1 - b0.x0);
+});
+
+test("splitRun keeps every LED in place (path and pixel runs)", () => {
+  let n = 0;
+  const id = () => `n${n++}`;
+  for (const [it, at] of [[wave({ offset: 2 }), 2], [toPixel(wave()), 2], [run({ count: 9, points: [[0, 0], [10, 0], [20, 5]] }), 1],
+                          [wave({ reverse: true, start: 100 }), 2], [toPixel(wave({ reverse: true, start: 7 })), 1]]) {
+    const [a, b] = splitRun(it, at, id);
+    const before = new Map(expandItem(it).leds.map((l) => [l.index, l]));
+    const after = [...expandItem(a).leds, ...expandItem(b).leds];
+    assert.equal(after.length, it.count);
+    for (const l of after) {
+      const o = before.get(l.index);
+      assert.ok(o && Math.hypot(o.x - l.x, o.y - l.y) < 0.5, `LED ${l.index} moved`);
+    }
+  }
+});
+
+test("straightenSegment, setHandleMode, symmetric handles", () => {
+  const c = curve();
+  assert.equal(isCurve(straightenSegment(c, 0), 0), false);
+  assert.equal(isCurve(straightenSegment(c, 0), 1), true);
+  const sym = setHandleMode(c, 1, "symmetric");
+  assert.equal(sym.handles[1].mode, "symmetric");
+  const moved = setHandle(sym, 1, "out", [100 + 60, 10]);
+  assert.deepEqual(moved.handles[1].in, [-60, -10]);
+  const corner = setHandle(setHandleMode(c, 1, "corner"), 1, "out", [150, 0]);
+  assert.deepEqual(corner.handles[1].in, c.handles[1].in);
+  assert.equal(translate(sym, 1, 1).handles[1].mode, "symmetric");
 });
