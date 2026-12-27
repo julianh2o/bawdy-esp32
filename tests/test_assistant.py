@@ -18,14 +18,19 @@ class _FakeLLM(BaseHTTPRequestHandler):
     requests: list = []
     reply = ["Here you go.\n\n```lua\n", "function pixel(n, t, p)\n  return 1, 0, 0\nend\n", "```\n"]
     status = 200
+    models: dict | None = None  # /v1/models body; None answers 200 with no body
+    models_status = 200
 
     def log_message(self, *args):
         pass
 
     def do_GET(self):
         if self.path == "/v1/models":
-            self.send_response(200)
+            body = json.dumps(type(self).models).encode() if type(self).models is not None else b""
+            self.send_response(type(self).models_status)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            self.wfile.write(body)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -110,6 +115,8 @@ class TestAssistantServer(unittest.TestCase):
         _health_cache.clear()
         _FakeLLM.requests = []
         _FakeLLM.status = 200
+        _FakeLLM.models = None
+        _FakeLLM.models_status = 200
         self.llm = ThreadingHTTPServer(("127.0.0.1", 0), _FakeLLM)
         Thread(target=self.llm.serve_forever, daemon=True).start()
         self.cfg = AssistantConfig(base_url=f"http://127.0.0.1:{self.llm.server_port}/v1", model="test-model", api_key="sk-1")
@@ -209,6 +216,94 @@ class TestAssistantServer(unittest.TestCase):
         cfg = AssistantConfig(base_url="http://127.0.0.1:9/v1", model="m")
         with self.assertRaises(AssistantError):
             list(stream_chat(cfg, [{"role": "user", "content": "hi"}]))
+
+    def strata(self, **kw):
+        return AssistantConfig(strata_base_url=self.cfg.base_url, strata_api_key="k", **kw)
+
+    def test_strata_stale_model_id_follows_the_loaded_model(self):
+        # Strata lists one model; a configured id for another quant would be rejected, so the loaded id is used.
+        _FakeLLM.models = {"data": [{"id": "qwen3.8-flash-next-unsloth-ud-q4_k_xl", "status": {"value": "loaded"}}]}
+        list(stream_chat(self.strata(strata_model="qwen3.8-flash-next-q2_0"), [{"role": "user", "content": "hi"}]))
+        self.assertEqual(_FakeLLM.requests[-1]["body"]["model"], "qwen3.8-flash-next-unsloth-ud-q4_k_xl")
+        self.assertEqual(_FakeLLM.requests[-1]["auth"], "Bearer k")
+
+    def test_strata_default_model_is_the_family_name(self):
+        cfg = self.strata()
+        self.assertEqual(cfg.providers[0].model, "qwen3.8-flash-next")
+        _FakeLLM.models = {"data": [{"id": "qwen3.8-flash-next-unsloth-ud-q4_k_xl"}, {"id": "other-model"}]}
+        status = cfg.status()
+        self.assertEqual(status["active"]["model"], "qwen3.8-flash-next-unsloth-ud-q4_k_xl")
+
+    def test_rejected_key_counts_as_down(self):
+        _FakeLLM.models_status = 401
+        status = self.strata().status()
+        self.assertIsNone(status["active"])
+        self.assertEqual(status["providers"][0]["reason"], "API key rejected")
+        with self.assertRaisesRegex(AssistantError, "API key rejected"):
+            list(stream_chat(self.strata(), [{"role": "user", "content": "hi"}]))
+
+    def test_model_not_served_or_still_loading_counts_as_down(self):
+        _FakeLLM.models = {"data": [{"id": "a"}, {"id": "b"}]}
+        self.assertIn("isn't served", AssistantConfig(base_url=self.cfg.base_url, model="c").status()["providers"][0]["reason"])
+        _health_cache.clear()
+        _FakeLLM.models = {"data": [{"id": "qwen3.8-flash-next-x", "status": {"value": "loading"}}]}
+        self.assertEqual(self.strata().status()["providers"][0]["reason"], "model loading")
+
+    def test_ollama_tag_matches(self):
+        _FakeLLM.models = {"object": "list", "data": [{"id": "qwen-lights:latest"}, {"id": "qwen-abliterated-48k:latest"}]}
+        cfg = AssistantConfig(base_url=self.cfg.base_url, model="qwen-abliterated-48k")
+        self.assertEqual(cfg.status()["active"]["model"], "qwen-abliterated-48k:latest")
+
+    def test_falls_through_when_strata_dies_after_its_probe(self):
+        from wled_sequencer import assistant
+        cfg = AssistantConfig(base_url=self.cfg.base_url, model="local-model", strata_base_url="http://127.0.0.1:9/v1")
+        strata = cfg.providers[0]
+        _health_cache[(strata.base_url, strata.model, strata.api_key)] = (assistant.time.monotonic(), {
+            "healthy": True, "model": strata.model, "reason": "", "checked_at": "x"})  # stale "healthy" verdict
+        chunks = list(stream_chat(cfg, [{"role": "user", "content": "hi"}]))
+        self.assertIn("Waiting for local-model…", [c["text"] for c in chunks if c["type"] == "status"])
+        self.assertEqual(_FakeLLM.requests[-1]["body"]["model"], "local-model")
+        self.assertFalse(provider_health(strata)["healthy"])  # remembered, so the badge shows it down
+
+    def test_status_explains_why_a_provider_is_down(self):
+        cfg = AssistantConfig(base_url="http://127.0.0.1:9/v1", model="m")
+        provider = cfg.status()["providers"][0]
+        self.assertFalse(provider["healthy"])
+        self.assertTrue(provider["reason"].startswith("unreachable"))
+
+
+class TestPatternDocs(unittest.TestCase):
+    def setUp(self):
+        self.app = SequencerAppServer(host="127.0.0.1", port=0, engine_url="http://127.0.0.1:9")
+        self.app.start()
+        self.base = f"http://127.0.0.1:{self.app.port}"
+
+    def tearDown(self):
+        self.app.stop()
+
+    def get(self, path, headers=None):
+        req = urllib.request.Request(f"{self.base}{path}", headers=headers or {})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.headers["Content-Type"], resp.read().decode()
+
+    def test_docs_is_markdown_with_the_runtime_contract(self):
+        ctype, body = self.get("/docs")
+        self.assertTrue(ctype.startswith("text/markdown"))
+        self.assertTrue(body.startswith("# Writing Lua patterns"))
+        for needle in ("## What a pattern is", "function pixel(n, t, p)", "## Common mistakes", "audio.bpm",
+                       "/patterns/check", "## Live values in detail"):
+            self.assertIn(needle, body)
+        self.assertNotIn("## How to answer", body)  # assistant-only instructions stay out
+        self.assertNotIn("{{", body)
+        self.assertIn(f"API={self.base}/engine/api", body)
+        self.assertEqual(self.get("/docs/")[1], body)
+        self.assertEqual(self.get("/docs.md")[1], body)
+
+    def test_docs_uses_the_public_host_behind_the_proxy(self):
+        _, body = self.get("/docs", {"Host": "lights.julianverse.net", "X-Forwarded-Proto": "https"})
+        self.assertIn("API=https://lights.julianverse.net/engine/api", body)
+        _, body = self.get("/docs", {"Host": "evil.example/<script>"})
+        self.assertIn("API=http://localhost/engine/api", body)
 
 
 if __name__ == "__main__":

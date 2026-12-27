@@ -316,19 +316,29 @@ export async function initAssistant(hooks) {
   const pollStatus = async () => {
     const badge = $("assistant-status");
     if (!badge) return;
-    badge.dataset.state = "checking";
-    badge.title = "Checking provider status…";
     try {
       const response = await fetch("/api/assistant/status", { cache: "no-store" });
       const status = await response.json();
       const active = status.active;
-      badge.dataset.state = active?.healthy ? "online" : "offline";
-      badge.title = active ? `Online · ${status.providers.find((p) => p.name === active.name)?.checked_at || "checked recently"}`
-        : `No provider reachable · ${status.providers.map((p) => `${p.display_name}: ${p.checked_at}`).join(", ")}`;
-      if (active?.display_name) $("assistant-model").textContent = active.display_name;
+      const providers = status.providers || [];
+      const down = providers.filter((p) => !p.healthy);
+      const checked = providers[0]?.checked_at ? new Date(providers[0].checked_at).toLocaleTimeString() : "";
+      badge.dataset.state = !active ? "offline" : active.name === providers[0]?.name ? "online" : "fallback";
+      const label = $("assistant-model");
+      if (!active) {
+        label.textContent = `AI offline: ${providers.map((p) => p.display_name).join(" and ") || "no server"} down`;
+      } else if (badge.dataset.state === "fallback") {
+        label.textContent = `${active.display_name} · ${down.map((p) => p.display_name).join(", ")} is down`;
+      } else {
+        label.textContent = active.display_name;
+      }
+      badge.title = [
+        ...providers.map((p) => `${p.display_name}: ${p.healthy ? "online" : `down (${p.reason || "unreachable"})`}`),
+        checked && `checked ${checked}`,
+      ].filter(Boolean).join("\n");
     } catch {
       badge.dataset.state = "offline";
-      badge.title = "Could not read provider status";
+      badge.title = "Could not read the assistant's status";
     }
   };
   pollStatus();

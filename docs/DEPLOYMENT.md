@@ -140,9 +140,9 @@ ASSISTANT_BASE_URL=http://10.10.0.40:11434/v1
 ASSISTANT_MODEL=qwen-abliterated-48k
 ASSISTANT_DISPLAY_NAME=Qwen Abliterated 48k
 # Optional higher-priority provider. Strata is preferred while healthy; local Ollama is fallback.
-STRATA_BASE_URL=https://strata.julianverse.net/v1
-STRATA_MODEL=your-model-name
+STRATA_BASE_URL=http://10.10.0.40:8080/v1
 STRATA_API_KEY=your-key
+# STRATA_MODEL defaults to qwen3.8-flash-next, which matches whichever quant Strata has loaded
 STRATA_DISPLAY_NAME=Qwen3.8 Flash Next (Strata)
 # DeepSeek's API
 ASSISTANT_BASE_URL=https://api.deepseek.com
@@ -153,6 +153,13 @@ ASSISTANT_API_KEY=sk-...
 The browser only talks to the web server (`/api/assistant/chat`), which holds the key and calls the model. Every code
 block in a reply is test-rendered in the browser with lightd's own Lua runtime. If it fails, the error is sent back to
 the model for a fix, up to twice. Nothing reaches the LEDs until you press Run.
+
+**Health and failover.** Each provider is probed with `GET {base_url}/models` (3 s timeout, cached 15 s). It counts as
+down when it doesn't answer, rejects the key, doesn't list the model, or lists it as not loaded. A server that lists
+exactly one model (Strata) gets that model even if `STRATA_MODEL` names an older quant, since Strata rejects ids of
+quants it hasn't loaded. Each request goes to the first healthy provider; if it turns out unreachable mid-request the
+next one is tried. The editor polls `GET /api/assistant/status` every 15 s: green dot = Strata, amber = running on
+the fallback (the label says which one is down), red = nothing reachable (hover for the reasons).
 
 Model choice: the model needs to be good at writing code and to fit **entirely** in the GPU's memory. When part of
 it spills into system RAM, replies slow down. On kvasir's 24 GB card, Qwen3.8 27B (`qwen3-8-64k`) passed every test

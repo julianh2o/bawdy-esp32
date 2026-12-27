@@ -59,6 +59,13 @@ services:
       ASSISTANT_MODEL: ${ASSISTANT_MODEL:-}
       ASSISTANT_API_KEY: ${ASSISTANT_API_KEY:-}
       ASSISTANT_REASONING_EFFORT: ${ASSISTANT_REASONING_EFFORT:-}
+      ASSISTANT_DISPLAY_NAME: ${ASSISTANT_DISPLAY_NAME:-}
+      # Preferred provider while it's healthy (Strata on kvasir); the ASSISTANT_* one is the fallback
+      STRATA_BASE_URL: ${STRATA_BASE_URL:-}
+      STRATA_MODEL: ${STRATA_MODEL:-}
+      STRATA_API_KEY: ${STRATA_API_KEY:-}
+      STRATA_REASONING_EFFORT: ${STRATA_REASONING_EFFORT:-}
+      STRATA_DISPLAY_NAME: ${STRATA_DISPLAY_NAME:-}
       # Dashboard (/) Home Assistant access; the token stays server-side (see docs/DEPLOYMENT.md)
       HA_URL: ${HA_URL:-}
       HA_TOKEN: ${HA_TOKEN:-}
