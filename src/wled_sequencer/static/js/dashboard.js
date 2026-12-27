@@ -136,6 +136,96 @@
     musicRefresh();
   }
 
+  // ---------- visuals (Cantrip / NYE / Plex Visuals on the TV, via telemeter) ----------
+  const VIS_KEY = "lights.visuals.pick";
+  const VIS_BUSY = { closing_other_kiosk: "Closing the other screen on demeter…", starting_sunshine: "Starting Sunshine on demeter…",
+    pinning_mic: "Picking the mic…", starting_cantrip: "Starting Cantrip…", starting_nye: "Starting the countdown…",
+    waking_tv: "Waking the TV…", starting_stream: "Starting Moonlight on the TV…", waiting_for_stream: "Waiting for the stream…",
+    ending_stream: "Ending the stream…", closing_kiosks: "Closing demeter's screens…", starting_plex: "Opening Plex on the TV…",
+    waiting_for_plex: "Waiting for Plex…", resetting_tv: "Resetting the TV…" };
+  const vis = { enabled: false, pending: false, fastPoll: 0, itemsKey: "", plexWarned: false, last: null };
+
+  function visStatus(s) {
+    if (s.busy) return [VIS_BUSY[s.busy] || "Working…", false];
+    if (vis.pending) return ["Starting…", false];
+    const a = s.active;
+    if (a && (a.kind === "cantrip" || a.kind === "nye")) return [`Streaming ${a.title} from demeter`, true];
+    if (a) return [`Playing ${a.title} on the TV`, true];
+    if (!s.tv || !s.tv.on) return ["TV is off (Play turns it on)", false];
+    return ["Nothing playing", false];
+  }
+
+  function renderVisuals(s) {
+    vis.last = s;
+    const sel = $("visuals-pick");
+    const items = s.items || [];
+    const key = JSON.stringify(items.map((i) => [i.kind, i.id, i.title]));
+    if (key !== vis.itemsKey) {
+      vis.itemsKey = key;
+      const want = sel.value || localStorage.getItem(VIS_KEY) || "";
+      sel.textContent = "";
+      let group = null;
+      for (const it of items) {
+        const opt = document.createElement("option");
+        opt.value = `${it.kind}:${it.id}`;
+        opt.textContent = it.title;
+        if (it.kind === "plex") {
+          if (!group) { group = document.createElement("optgroup"); group.label = "Plex Visuals"; sel.appendChild(group); }
+          group.appendChild(opt);
+        } else sel.appendChild(opt);
+      }
+      if (want && [...sel.options].some((o) => o.value === want)) sel.value = want;
+    }
+    const [text, live] = visStatus(s);
+    const st = $("visuals-status");
+    st.textContent = text;
+    st.classList.toggle("live", live);
+    const working = vis.pending || Boolean(s.busy);
+    $("visuals-play").disabled = working || !sel.value;
+    $("visuals-stop").disabled = working;
+    $("visuals-play").classList.toggle("busy", working);
+    if (s.plex_error && !vis.plexWarned) { vis.plexWarned = true; toast(s.plex_error, true); }
+  }
+
+  async function visualsRefresh(force = false) {
+    if (!vis.enabled || (document.hidden && !force)) return;
+    try { renderVisuals(await call("GET", "/visuals")); }
+    catch (e) {
+      if (e.code === "not_deployed") { vis.enabled = false; $("visuals").hidden = true; return; }
+      $("visuals-status").textContent = e.message;
+    }
+  }
+
+  async function visualsRun(path, body) {
+    if (vis.pending) return;
+    vis.pending = true;
+    if (vis.last) renderVisuals(vis.last);
+    vis.fastPoll = setInterval(() => visualsRefresh(true), 1000);  // live step text while it runs (up to ~60 s)
+    try { renderVisuals(await call("POST", path, body)); }
+    catch (e) { toast(e.message, true); }
+    finally {
+      clearInterval(vis.fastPoll);
+      vis.pending = false;
+      visualsRefresh(true);
+    }
+  }
+
+  function setupVisuals() {
+    const sel = $("visuals-pick");
+    sel.addEventListener("change", () => { try { localStorage.setItem(VIS_KEY, sel.value); } catch (_) { /* private mode */ } });
+    $("visuals-play").addEventListener("click", () => {
+      const v = sel.value;
+      const i = v.indexOf(":");
+      if (i < 0) return;
+      try { localStorage.setItem(VIS_KEY, v); } catch (_) { /* private mode */ }
+      visualsRun("/visuals/launch", { kind: v.slice(0, i), id: v.slice(i + 1) });
+    });
+    $("visuals-stop").addEventListener("click", () => visualsRun("/visuals/stop", {}));
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) visualsRefresh(); });
+    setInterval(visualsRefresh, POLL_MS);
+    visualsRefresh(true);  // fill the dropdown even if the page loads in a background tab
+  }
+
   // ---------- helpers ----------
 
   async function call(method, path, body) {
@@ -147,7 +237,11 @@
     const resp = await fetch(API + path, opts);
     let data = null;
     try { data = await resp.json(); } catch (_) { /* empty body */ }
-    if (!resp.ok) throw new Error((data && data.message) || `HTTP ${resp.status}`);
+    if (!resp.ok) {
+      const err = new Error((data && data.message) || `HTTP ${resp.status}`);
+      err.code = data && data.code;
+      throw err;
+    }
     if (data && data.warnings && data.warnings.length) toast(data.warnings[0], true);
     return data;
   }
@@ -444,6 +538,9 @@
     music.enabled = Boolean(info.music);
     $("music").hidden = !music.enabled;
     if (music.enabled) { setPlayIcon("play"); setupMusic(); }
+    vis.enabled = Boolean(info.visuals);
+    $("visuals").hidden = !vis.enabled;
+    if (vis.enabled) setupVisuals();
     buildHouseScenes(info.house_scenes || []);
     const box = $("areas");
     for (const a of info.areas || []) box.appendChild(buildArea(a));

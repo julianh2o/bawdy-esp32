@@ -318,3 +318,11 @@ input[type="range"]:disabled { opacity: 0.4; }
 .jam-button svg { width: 30px; height: 30px; fill: currentColor; }
 .jam-button.dimmed { opacity: .4; }
 .jam-button:active { transform: scale(.94); }
+/* visuals card (telemeter: Cantrip / NYE / Plex Visuals on the TV) */
+.visuals { margin: 0; }
+.visuals-row { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 48px; }
+.visuals-icon { flex: none; width: 40px; height: 40px; border-radius: 8px; background: var(--iris-soft); color: var(--iris); display: grid; place-items: center; }
+.visuals-icon svg { width: 22px; height: 22px; fill: currentColor; }
+.visuals-pick { flex: 1; min-width: 0; height: 40px; padding: 0 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text); font: inherit; font-size: 15px; text-overflow: ellipsis; }
+.visuals-status { padding: 0 2px 8px 46px; color: var(--muted); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.visuals-status.live { color: var(--text); font-weight: 600; }

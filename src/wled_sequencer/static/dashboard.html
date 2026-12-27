@@ -11,7 +11,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Lights</title>
-  <link rel="stylesheet" href="/css/dashboard.css">
+  <link rel="stylesheet" href="/css/dashboard.css?v=visuals1">
 </head>
 <body>
   <header class="top">
@@ -47,6 +47,18 @@
       </div>
     </section>
 
+    <section class="visuals" id="visuals" hidden aria-label="Visuals">
+      <div class="music-card visuals-card">
+        <div class="visuals-row">
+          <span class="visuals-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 5h18a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-7v2h3v2H7v-2h3v-2H3a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm1 2v8h16V7H4Z"/></svg></span>
+          <select id="visuals-pick" class="visuals-pick" aria-label="What to show on the TV"></select>
+          <button type="button" id="visuals-play" class="music-btn music-play" aria-label="Play on the TV"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z"/></svg></button>
+          <button type="button" id="visuals-stop" class="music-btn" aria-label="Stop"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg></button>
+        </div>
+        <div id="visuals-status" class="visuals-status" role="status">…</div>
+      </div>
+    </section>
+
     <section aria-label="Areas">
       <div id="areas" class="areas"></div>
     </section>
@@ -62,6 +74,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/js/dashboard.js"></script>
+  <script src="/js/dashboard.js?v=visuals1"></script>
 </body>
 </html>
