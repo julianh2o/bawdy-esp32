@@ -7,10 +7,12 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from lightd import ApiServer, Lightd
 from lightd.lua import Pattern, PatternError
-from lightd.planes import PlaneError, PlaneStore, channel_coords, expand_item, resolve, sniff_image, validate_item
+from lightd.planes import (PlaneError, PlaneStore, channel_coords, expand_item, flatten, resolve, sniff_image,
+                           validate_item)
 from lightd.runs import OverlayConflict, RunManager, TEST_IDLE_SECONDS
 from lightd.targets import Target
 from test_lightd import RED, RunsTest
@@ -47,6 +49,44 @@ class TestGeometry(unittest.TestCase):
     def test_reverse_and_start(self):
         leds, _ = expand_item(run_item(start=10, reverse=True))
         self.assertEqual(leds, [(12, 0.0, 0.0), (11, 5.0, 0.0), (10, 10.0, 0.0)])
+
+    def test_bezier_vectors_shared_with_the_editor(self):
+        # plane-geom.test.mjs checks the same file, so planes.py and plane-geom.js flatten curves the same way.
+        doc = json.loads((Path(__file__).parent / "fixtures" / "plane_bezier_vectors.json").read_text())
+        self.assertGreaterEqual(len(doc["cases"]), 3)
+        for case in doc["cases"]:
+            item = validate_item(case["item"])
+            leds, overflow = expand_item(item)
+            self.assertEqual(overflow, case["expected"]["overflow"], case["name"])
+            self.assertEqual(len(flatten(item["points"], item.get("handles"))), case["expected"]["path_points"], case["name"])
+            for (i, x, y), (ei, ex, ey) in zip(leds, case["expected"]["leds"], strict=True):
+                self.assertEqual(i, ei, case["name"])
+                self.assertAlmostEqual(x, ex, delta=2e-3, msg=case["name"])
+                self.assertAlmostEqual(y, ey, delta=2e-3, msg=case["name"])
+
+    def test_bezier_stays_close_to_the_curve(self):
+        # A quarter circle (handles 0.5523 r): every flattened point within the tolerance of radius 100.
+        k = 55.23
+        item = run_item(points=[[100, 0], [0, 100]], handles=[{"out": [0, k]}, {"in": [k, 0]}], count=50)
+        path = flatten(item["points"], item["handles"])
+        self.assertGreater(len(path), 5)
+        for x, y in path:
+            self.assertLess(abs(math.hypot(x, y) - 100), 0.5)
+        leds, _ = expand_item(item)
+        self.assertEqual((leds[0][1], leds[0][2]), (100, 0))
+        self.assertEqual((round(leds[-1][1], 3), round(leds[-1][2], 3)), (0, 100))
+        # LEDs spread evenly along the arc: neighbours about (pi * 100 / 2) / 49 apart
+        gaps = [math.dist(a[1:], b[1:]) for a, b in zip(leds, leds[1:])]
+        self.assertLess(max(gaps) - min(gaps), 0.2)
+
+    def test_handles_validation(self):
+        item = run_item(points=[[0, 0], [10, 0], [20, 0]], handles=[None, {"in": [-2, 1], "out": None}, None])
+        self.assertEqual(item["handles"], [None, {"in": [-2.0, 1.0], "out": None}, None])
+        self.assertNotIn("handles", run_item(handles=[None, {"in": [0, 0], "out": None}]))  # nothing left: dropped
+        self.assertNotIn("handles", run_item())
+        for bad in ([None], "x", [None, 5], [None, {"in": [1]}], [None, {"out": [math.nan, 0]}]):
+            with self.assertRaises(PlaneError, msg=str(bad)):
+                run_item(handles=bad)
 
     def test_validation(self):
         for bad in (

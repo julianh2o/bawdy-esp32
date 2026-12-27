@@ -5,7 +5,9 @@ A plane has a size in cm and a list of items, each mapping LEDs of one channel t
 - ``led``: one LED, ``{target, index, x, y}``
 - ``run``: ``count`` LEDs from ``start`` laid along a polyline ``points`` (2+ ``[x, y]``), either ``spacing`` cm apart
   from ``offset`` cm along the path (layout ``spacing``) or spread evenly from the first point to the last (``fit``).
-  ``reverse`` puts LED ``start`` at the end of the path.
+  ``reverse`` puts LED ``start`` at the end of the path. Optional ``handles`` (one per point: null or
+  ``{in: [dx, dy], out: [dx, dy]}``, cm relative to the point) turn segments into cubic beziers; the path is the
+  flattened curve (see ``flatten``), so both layouts work the same on curves.
 
 Coordinates are cm with the origin at the top left and y down. ``index`` is the LED index a pattern sees as ``n``.
 Everything lives in one JSON file; each change bumps the plane's ``rev`` and saves a copy in the history directory.
@@ -79,6 +81,25 @@ def _point(value: Any, name: str) -> list[float]:
     return [round(_num(value[0], name), 3), round(_num(value[1], name), 3)]
 
 
+def _handles(raw: Any, count: int) -> list[dict[str, Any] | None] | None:
+    """A run's bezier handles: one entry per point, ``null`` or ``{in: [dx, dy], out: [dx, dy]}`` (cm, relative to the
+    point; either side may be null). None when there are none at all."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(raw) != count:
+        raise PlaneError("'handles' must be a list with one entry (null or {in, out}) per point")
+    out: list[dict[str, Any] | None] = []
+    for h in raw:
+        if h is None:
+            out.append(None)
+            continue
+        if not isinstance(h, dict):
+            raise PlaneError("Each handle must be null or {in: [dx, dy], out: [dx, dy]}")
+        clean = {side: (None if h.get(side) is None else _point(h.get(side), f"handles.{side}")) for side in ("in", "out")}
+        out.append(clean if any(v is not None and (v[0] or v[1]) for v in clean.values()) else None)
+    return out if any(out) else None
+
+
 def validate_item(raw: Any) -> dict[str, Any]:
     """A clean item (known keys only) from client JSON, without its id. Raises PlaneError."""
     if not isinstance(raw, dict):
@@ -95,6 +116,9 @@ def validate_item(raw: Any) -> dict[str, Any]:
         if not isinstance(points, list) or not 2 <= len(points) <= MAX_POINTS:
             raise PlaneError(f"'points' must be a list of 2 to {MAX_POINTS} [x, y] points")
         out["points"] = [_point(p, "points") for p in points]
+        handles = _handles(raw.get("handles"), len(points))
+        if handles is not None:
+            out["handles"] = handles
         layout = raw.get("layout", "spacing")
         if layout not in ("spacing", "fit"):
             raise PlaneError("'layout' must be 'spacing' or 'fit'")
@@ -184,11 +208,52 @@ def point_at(points: list[list[float]], dist: float) -> tuple[float, float]:
     return points[-1][0], points[-1][1]
 
 
+FLATTEN_TOLERANCE = 0.5  # cm: how far a flattened bezier may stray from the real curve
+MAX_CURVE_STEPS = 64
+
+
+def _handle(handles: list[Any] | None, i: int, side: str) -> list[float] | None:
+    h = handles[i] if handles else None
+    v = h.get(side) if h else None
+    return v if v and (v[0] or v[1]) else None
+
+
+def _cubic_at(c: tuple[Any, Any, Any, Any], t: float) -> list[float]:
+    a, c1, c2, b = c
+    mt = 1 - t
+    k0, k1, k2, k3 = mt * mt * mt, 3 * mt * mt * t, 3 * mt * t * t, t * t * t
+    return [k0 * a[0] + k1 * c1[0] + k2 * c2[0] + k3 * b[0], k0 * a[1] + k1 * c1[1] + k2 * c2[1] + k3 * b[1]]
+
+
+def flatten(points: list[list[float]], handles: list[Any] | None = None) -> list[list[float]]:
+    """The polyline a run's LEDs follow: segment i -> i+1 is a cubic from point i's ``out`` handle to point i+1's
+    ``in`` handle (straight when both are missing), cut into enough straight steps (Wang's formula) to stay within
+    FLATTEN_TOLERANCE of the curve. Mirrored exactly by plane-geom.js ``flatten``."""
+    if not handles or not any(handles):
+        return [[p[0], p[1]] for p in points]
+    out = [[points[0][0], points[0][1]]]
+    for i in range(len(points) - 1):
+        a, b = points[i], points[i + 1]
+        ho, hi = _handle(handles, i, "out"), _handle(handles, i + 1, "in")
+        if ho is None and hi is None:
+            out.append([b[0], b[1]])
+            continue
+        ho, hi = ho or [0, 0], hi or [0, 0]
+        c = (a, [a[0] + ho[0], a[1] + ho[1]], [b[0] + hi[0], b[1] + hi[1]], b)
+        x1, y1 = a[0] - 2 * c[1][0] + c[2][0], a[1] - 2 * c[1][1] + c[2][1]
+        x2, y2 = c[1][0] - 2 * c[2][0] + b[0], c[1][1] - 2 * c[2][1] + b[1]
+        m = max(math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2))
+        n = max(1, min(MAX_CURVE_STEPS, math.ceil(math.sqrt(0.75 * m / FLATTEN_TOLERANCE))))
+        for k in range(1, n + 1):
+            out.append([b[0], b[1]] if k == n else _cubic_at(c, k / n))
+    return out
+
+
 def expand_item(item: dict[str, Any]) -> tuple[list[tuple[int, float, float]], bool]:
     """An item's LEDs as ``[(index, x, y)]`` (cm), plus whether a spacing run is longer than its path."""
     if item["kind"] == "led":
         return [(item["index"], item["x"], item["y"])], False
-    points, count = item["points"], item["count"]
+    points, count = flatten(item["points"], item.get("handles")), item["count"]
     length = path_length(points)
     out = []
     overflow = False
