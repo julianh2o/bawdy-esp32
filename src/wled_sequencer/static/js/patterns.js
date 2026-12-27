@@ -7,8 +7,12 @@
  *  - On deck: one line per strip, kept in localStorage. Nothing reaches the strips until Send. Click an empty deck
  *    slot to place the selected pattern on it (the selection stays, so you can fill several strips in a row); click
  *    a staged slot to select it; its × clears it. Staging a scene replaces the whole deck.
- *  - Send: one POST /runs per group of identical lines (or POST /scenes/<name>/activate when the deck is exactly a
- *    saved scene). Lines already matching what's playing are skipped.
+ *  - Planes: plane patterns (Lua with plane(x, y, t, p, n)) go on plane lines, keyed "plane:<id>" on the deck, in a
+ *    collapsible group above the strips. A plane takes only the LEDs it maps; strip patterns keep the rest (the deck
+ *    warns about the overlap). Plane patterns preview on the plane's dots and on a plain square.
+ *  - Send: one POST /runs per group of identical lines, one POST /runs {plane} per plane line (or POST
+ *    /scenes/<name>/activate when the deck is exactly a saved scene). Lines already matching what's playing are
+ *    skipped.
  *  - Editor modal: the CodeMirror editor, the full preview and the assistant chat, all on the working copy.
  *
  * Talks to lightd through the web server's /engine/* proxy. Previews run lightd's own runtime.lua in wasmoon
@@ -27,7 +31,26 @@ const MINI_FPS = 10; // deck-line and live-bar previews
 const API_VALUES_MS = 100; // how often the preview fetches values for type = "api" params
 const DECK_KEY = "lightd.deck";
 const NAME_RE = /^[a-z0-9_-]{1,64}$/;
-const NEW_EXAMPLE = "solid"; // + New starts from this example
+const NEW_EXAMPLE = "solid"; // + New → Strip pattern starts from this example
+const PLANES_OPEN_KEY = "lightd.deck.planesOpen";
+const LIB_FILTER_KEY = "lightd.library.filter";
+const SQUARE_KEY = "lightd.preview.square";
+const SQUARE_N = 64; // the square preview's grid (SQUARE_N x SQUARE_N samples of plane(); 96 cost ~60 ms a frame)
+const PLANE_PREFIX = "plane:";
+const isPlaneKey = (key) => key.startsWith(PLANE_PREFIX);
+const planeIdOf = (key) => key.slice(PLANE_PREFIX.length);
+// + New → Plane pattern starts here (the planes editor's "x sweep" example).
+const NEW_PLANE_CODE = `-- A soft bar sweeping left to right across the plane
+-- plane(x, y, t, p, n): x, y from 0 to 1 (y down), p.width / p.height = the plane's size in cm, n = the LED's index
+params = { speed = { default = 0.25, min = 0, max = 2 }, band = { default = 0.08, min = 0.01, max = 0.5 },
+           color = "#ffb040" }
+function plane(x, y, t, p, n)
+  local d = math.abs(x - (t * p.speed) % 1)
+  local k = math.max(0, 1 - d / p.band)
+  return p.color.r * k, p.color.g * k, p.color.b * k
+end
+`;
+const PLANE_ICON = '<svg class="plane-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5 8 2l6 2.5L8 7z"/><path d="M2 8.2 8 10.7l6-2.5"/><path d="M2 11.7 8 14.2l6-2.5"/></svg>';
 
 const S = {
   library: [],
@@ -35,6 +58,14 @@ const S = {
   controllers: [],
   runs: [],
   scenes: [],
+  planes: [], // GET /planes: {id, name, leds, coverage: {target: {mapped, total}}, ...}
+  planeMaps: new Map(), // plane id -> {width, height, leds: [{target, index, x, y}], rev}
+  planeRuns: [], // GET /runs plane_runs
+  superseded: {}, // GET /runs superseded: target -> LEDs a plane run takes from its strip run
+  kind: "strip", // what the working copy's code defines: strip (pixel), plane (plane) or both
+  previewPlane: "", // the plane the plane preview draws on
+  planesOpen: true,
+  libFilter: "all",
   online: false,
   schema: {}, // params declared by the working copy's code (last version that compiled)
   apiValues: {}, // the values API (/values), fed to type = "api" params in the preview
@@ -163,7 +194,7 @@ async function patternSource(name) {
 let fetching = new Set();
 function ensureSources() {
   const names = new Set([...Object.values(S.deck).filter((l) => l && !l.code).map((l) => l.pattern),
-    ...S.runs.filter((r) => r.pattern).map((r) => r.pattern)]);
+    ...[...S.runs, ...S.planeRuns].filter((r) => r.pattern).map((r) => r.pattern)]);
   for (const name of names) {
     if (S.sources.has(name) || fetching.has(name) || !inLibrary(name)) continue;
     fetching.add(name);
@@ -219,7 +250,8 @@ async function selectDeck(target) {
   if (code === null) {
     try { code = await patternSource(line.pattern); } catch (e) { banner(`Could not open ${line.pattern}: ${e.message}`, "err"); return; }
   }
-  const ch = channel(target);
+  const ch = isPlaneKey(target) ? null : channel(target);
+  if (isPlaneKey(target)) { S.previewPlane = planeIdOf(target); renderPlanePicker(); }
   setSel(makeSel({ name: line.pattern, source: "deck", target, code, params: line.params, brightness: line.brightness ?? 1,
     from: line.from }), { count: ch?.length, reversed: ch?.reversed });
 }
@@ -232,9 +264,10 @@ async function selectLive(target) {
     try { code = await patternSource(run.pattern); } catch (e) { banner(`Could not open ${run.pattern}: ${e.message}`, "err"); return; }
   }
   if (code == null) return; // ad-hoc code started elsewhere: lightd doesn't hand its source out
-  const ch = channel(target);
+  const ch = isPlaneKey(target) ? null : channel(target);
+  if (isPlaneKey(target)) { S.previewPlane = planeIdOf(target); renderPlanePicker(); }
   setSel(makeSel({ name: run.pattern || "untitled", source: "live", target, scene: run.scene, code, params: run.params || {},
-    brightness: ch?.brightness ?? 1 }), { count: ch?.length, reversed: ch?.reversed });
+    brightness: isPlaneKey(target) ? run.brightness ?? 1 : ch?.brightness ?? 1 }), { count: ch?.length, reversed: ch?.reversed });
 }
 
 // Deselect: the ✕ on the Selected panel or Esc. Edits are guarded like any other selection change.
@@ -243,12 +276,23 @@ function deselect() {
   setSel(null);
 }
 
-async function newPattern() {
+// + New opens a small menu: a strip pattern (pixel) or a plane pattern (plane), each from its own starting code.
+function toggleNewMenu(open = $("new-menu").hidden) {
+  $("new-menu").hidden = !open;
+  $("new-btn").setAttribute("aria-expanded", String(open));
+  if (open) $("new-menu").querySelector("button")?.focus();
+}
+
+async function newPattern(kind = "strip") {
+  toggleNewMenu(false);
   if (!confirmDiscard()) return;
   let code = null;
-  try { code = (await api("GET", `/examples/${NEW_EXAMPLE}`)).source; } catch { /* older lightd without examples */ }
-  if (code == null) {
-    try { code = await patternSource(NEW_EXAMPLE); } catch { code = "function pixel(n, t, p)\n  return 1, 0.5, 0\nend\n"; }
+  if (kind === "plane") code = NEW_PLANE_CODE;
+  else {
+    try { code = (await api("GET", `/examples/${NEW_EXAMPLE}`)).source; } catch { /* older lightd without examples */ }
+    if (code == null) {
+      try { code = await patternSource(NEW_EXAMPLE); } catch { code = "function pixel(n, t, p)\n  return 1, 0.5, 0\nend\n"; }
+    }
   }
   setSel(makeSel({ name: "untitled", source: "new", code }));
   openEditor();
@@ -436,7 +480,16 @@ function placeOn(target) {
   const s = S.sel;
   if (!s) return;
   if (S.preview.compile && !S.preview.ok) { banner("The code doesn't compile yet; fix it in the editor first.", "err"); return; }
-  const ch = channel(target);
+  const onPlane = isPlaneKey(target);
+  if (onPlane && S.kind === "strip") {
+    banner(`${s.name} has no plane(x, y, t, p, n) function, so it can't play on a plane. Pick a plane pattern (the ones with the plane icon), or + New → Plane pattern.`, "err", 6000);
+    return;
+  }
+  if (!onPlane && S.kind === "plane") {
+    banner(`${s.name} is a plane pattern (it only has plane()), so it plays on planes, not along a strip. Put it on a plane line above.`, "err", 6000);
+    return;
+  }
+  const ch = onPlane ? null : channel(target);
   if (ch && !ch.on_board) return;
   const edited = codeChanged(s) || paramsChanged(s);
   const from = s.source === "new" ? "new" : edited ? "edited" : s.source === "library" ? "library" : "copied";
@@ -658,9 +711,88 @@ async function initPreview() {
       if not ok then return "!" .. tostring(data) end
       return data
     end
+    -- What the working copy defines: "plane", "both" or "strip" (pixel only, or nothing yet).
+    function preview_kind()
+      if not env then return "" end
+      local hp, hx = type(env.plane) == "function", type(env.pixel) == "function"
+      if hp then return hx and "both" or "plane" end
+      return "strip"
+    end
+    -- Planes for plane previews, by key: { W, H, chans = { {count, xs, ys}, ... } }.
+    -- spec: one line per channel, "count|n,x,y;n,x,y;..." (x, y in 0..1).
+    local planes = {}
+    function plane_set(key, spec, w, h)
+      local chans = {}
+      for line in spec:gmatch("[^\\n]+") do
+        local count, rest = line:match("^(%d+)|(.*)$")
+        count = tonumber(count)
+        local xs, ys = {}, {}
+        for i = 1, count do xs[i] = false; ys[i] = false end
+        for n, x, y in rest:gmatch("(%d+),([%d%.e%-]+),([%d%.e%-]+)") do
+          n = tonumber(n)
+          if n < count then xs[n + 1] = tonumber(x); ys[n + 1] = tonumber(y) end
+        end
+        chans[#chans + 1] = { count = count, xs = xs, ys = ys }
+      end
+      planes[key] = { W = w, H = h, chans = chans }
+    end
+    local function render_on_plane(e, pp, key, t)
+      local pl = planes[key]
+      if not e or not pl then return "" end
+      local out = {}
+      for i, c in ipairs(pl.chans) do
+        pp.strip, pp.strips, pp.width, pp.height = i - 1, #pl.chans, pl.W, pl.H
+        local ok, data = RT.render_plane_hex(e, c.count, c.xs, c.ys, t, pp, false, false)
+        if not ok then return "!" .. tostring(data) end
+        out[i] = data
+      end
+      return table.concat(out, "|")
+    end
+    function preview_plane_render(key, t)
+      if not env or type(env.plane) ~= "function" then return "" end
+      return render_on_plane(env, p, key, t)
+    end
+    -- The square preview: plane() over an N x N grid (cell centres, x, y in 0..1, n = 0) as one hex string, row by row.
+    local sq = { n = 0 }
+    function preview_square(n, t, w, h)
+      if not env or type(env.plane) ~= "function" then return "" end
+      if sq.n ~= n then
+        sq = { n = n, xs = {}, ys = {} }
+        for j = 0, n - 1 do for i = 0, n - 1 do
+          sq.xs[#sq.xs + 1] = (i + 0.5) / n; sq.ys[#sq.ys + 1] = (j + 0.5) / n
+        end end
+      end
+      local orig = env.plane
+      env.plane = function(x, y, tt, pp, _) return orig(x, y, tt, pp, 0) end
+      p.strip, p.strips, p.width, p.height = 0, 1, w, h
+      local ok, data = RT.render_plane_hex(env, n * n, sq.xs, sq.ys, t, p, false, false)
+      env.plane = orig
+      if not ok then return "!" .. tostring(data) end
+      return data
+    end
+    function mini_plane_render(id, key, t)
+      local m = minis[id]
+      if not m or type(m.env.plane) ~= "function" then return "" end
+      local okp, pp = pcall(RT.params, m.env, m.values)
+      if not okp then return "!" .. tostring(pp) end
+      return render_on_plane(m.env, pp, key, t)
+    end
+    function mini_kind(id)
+      local m = minis[id]
+      if not m then return "" end
+      local hp, hx = type(m.env.plane) == "function", type(m.env.pixel) == "function"
+      if hp then return hx and "both" or "plane" end
+      return "strip"
+    end
   `);
   S.preview.compile = lua.global.get("preview_compile");
   S.preview.render = lua.global.get("preview_render");
+  S.preview.kindFn = lua.global.get("preview_kind");
+  S.preview.planeSet = lua.global.get("plane_set");
+  S.preview.planeRender = lua.global.get("preview_plane_render");
+  S.preview.square = lua.global.get("preview_square");
+  S.mini.planeRender = lua.global.get("mini_plane_render");
+  S.mini.kind = lua.global.get("mini_kind");
   S.preview.clearParams = lua.global.get("preview_clear_params");
   S.preview.setParam = lua.global.get("preview_param");
   S.preview.schema = lua.global.get("preview_schema");
@@ -678,6 +810,8 @@ function compilePreview() {
     S.preview.ok = false;
     S.preview.error = null;
     if (!S.sel) S.schema = {};
+    S.kind = "strip";
+    updatePreviewMode();
     showError(null);
     renderParams();
     updateSelButtons();
@@ -689,9 +823,11 @@ function compilePreview() {
   showError(err || null);
   if (!err) {
     try { S.schema = JSON.parse(S.preview.schema() || "{}"); } catch { /* keep the last schema */ }
+    S.kind = S.preview.kindFn() || "strip";
     pushPreviewParams();
     renderParams();
   }
+  updatePreviewMode();
   updateSelMarkers();
 }
 
@@ -763,6 +899,8 @@ function drawPreview(now) {
     if (showFull) paintStrip(full, null, 1);
     return;
   }
+  if (S.kind !== "strip") drawPlanePreview(showFull);
+  if (S.kind === "plane") return; // no pixel(): nothing to show along a strip
   const count = Math.max(1, Math.min(2000, parseInt($("preview-count").value, 10) || 150));
   const t = previewTime();
   const t0 = performance.now();
@@ -779,6 +917,148 @@ function drawPreview(now) {
     $("preview-time").textContent = `t = ${t.toFixed(1)} (${new Date(t * 1000).toLocaleTimeString()})`;
     $("preview-perf").textContent = `${count} px · ${ms.toFixed(1)} ms/frame`;
   }
+}
+
+// ---------- planes: data, plane previews (dots + square) ----------
+
+async function loadPlanes() {
+  try {
+    S.planes = (await api("GET", "/planes")).planes || [];
+  } catch {
+    return; // older lightd or offline: keep what we had
+  }
+  for (const p of S.planes) {
+    const have = S.planeMaps.get(p.id);
+    if (!have || have.rev !== p.rev) loadPlaneMap(p.id);
+  }
+  for (const id of [...S.planeMaps.keys()]) if (!S.planes.some((p) => p.id === id)) S.planeMaps.delete(id);
+  for (const key of Object.keys(S.deck)) {
+    if (isPlaneKey(key) && !S.planes.some((p) => p.id === planeIdOf(key))) delete S.deck[key]; // plane deleted
+  }
+  renderPlanePicker();
+}
+
+const mapLoads = new Set();
+async function loadPlaneMap(id) {
+  if (mapLoads.has(id)) return;
+  mapLoads.add(id);
+  try {
+    const m = await api("GET", `/planes/${encodeURIComponent(id)}/map`);
+    S.planeMaps.set(id, { width: m.width, height: m.height, rev: m.rev, leds: m.leds });
+    pushPlaneToLua(id);
+  } catch { /* try again on the next poll */ } finally {
+    mapLoads.delete(id);
+  }
+}
+
+/** Channels a plane maps, in the order the Lua previews render them: [{target, count}]. */
+function planeChannels(id) {
+  const m = S.planeMaps.get(id);
+  if (!m) return [];
+  const by = new Map();
+  for (const l of m.leds) by.set(l.target, Math.max(by.get(l.target) ?? 0, l.index + 1));
+  return [...by.keys()].sort().map((t) => ({ target: t, count: Math.max(channel(t)?.length ?? 0, by.get(t)) }));
+}
+
+function pushPlaneToLua(id) {
+  const m = S.planeMaps.get(id);
+  if (!m || !S.preview.planeSet) return;
+  const chans = planeChannels(id);
+  const lines = chans.map(({ target, count }) => `${count}|` + m.leds.filter((l) => l.target === target)
+    .map((l) => `${l.index},${(l.x / m.width).toFixed(5)},${(l.y / m.height).toFixed(5)}`).join(";"));
+  S.preview.planeSet(id, lines.join("\n"), m.width, m.height);
+  m.chans = chans;
+}
+
+function planeName(id) {
+  return S.planes.find((p) => p.id === id)?.name || id;
+}
+
+function renderPlanePicker() {
+  const sel = $("preview-plane");
+  const options = S.planes.map((p) => ({ value: p.id, label: `${p.name} · ${p.leds} LEDs` }));
+  if (!S.previewPlane || !S.planes.some((p) => p.id === S.previewPlane)) S.previewPlane = S.planes[0]?.id || "";
+  syncSelect(sel, options.length ? options : [{ value: "", label: "No planes yet", disabled: true }], S.previewPlane);
+}
+
+// Which previews show: strips for pixel(), the plane panes for plane() (both for patterns with both).
+function updatePreviewMode() {
+  const plane = S.kind === "plane" || S.kind === "both";
+  $("plane-preview").hidden = !plane;
+  $("plane-preview").classList.toggle("no-square", !$("square-on").checked);
+  $("sel-plane-canvas").hidden = !plane;
+  $("sel-canvas").hidden = S.kind === "plane";
+  for (const id of ["preview-canvas", "preview-count"]) {
+    const node = $(id);
+    (id === "preview-count" ? node.closest("label") : node).hidden = S.kind === "plane";
+  }
+  $("preview-reversed").closest("label").hidden = S.kind === "plane";
+}
+
+/** Draw a plane's LEDs (hex frames per channel, from the Lua previews) as dots, fitted into the canvas. */
+function paintPlane(canvas, id, out, { dot } = {}) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+  if (!w || !h) return;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#07080a";
+  ctx.fillRect(0, 0, w, h);
+  const m = S.planeMaps.get(id);
+  if (!m || !m.chans) return;
+  const pad = 4 * dpr;
+  const k = Math.min((w - 2 * pad) / m.width, (h - 2 * pad) / m.height);
+  const ox = (w - m.width * k) / 2, oy = (h - m.height * k) / 2;
+  const parts = out && !out.startsWith("!") ? out.split("|") : null;
+  const idx = new Map(m.chans.map((c, i) => [c.target, i]));
+  const r = dot ?? Math.max(1, Math.min(3.5 * dpr, k * 1.2));
+  for (const l of m.leds) {
+    const hex = parts?.[idx.get(l.target)];
+    ctx.fillStyle = hex && hex.length >= l.index * 6 + 6 ? `#${hex.substr(l.index * 6, 6)}` : "#1c1f26";
+    ctx.fillRect(ox + l.x * k - r / 2, oy + l.y * k - r / 2, r, r);
+  }
+}
+
+let squareImage = null;
+function paintSquare(canvas, hex, n) {
+  const ctx = canvas.getContext("2d");
+  if (canvas.width !== n) { canvas.width = n; canvas.height = n; }
+  if (!squareImage || squareImage.width !== n) squareImage = ctx.createImageData(n, n);
+  const d = squareImage.data;
+  for (let i = 0; i < n * n; i++) {
+    d[i * 4] = parseInt(hex.substr(i * 6, 2), 16);
+    d[i * 4 + 1] = parseInt(hex.substr(i * 6 + 2, 2), 16);
+    d[i * 4 + 2] = parseInt(hex.substr(i * 6 + 4, 2), 16);
+    d[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(squareImage, 0, 0);
+}
+
+let lastSquare = 0;
+function drawPlanePreview(showFull) {
+  const id = S.previewPlane;
+  const t = previewTime();
+  const t0 = performance.now();
+  const out = id && S.planeMaps.get(id)?.chans ? S.preview.planeRender(id, t) : "";
+  if (out.startsWith("!")) {
+    if (S.preview.error !== out.slice(1)) { S.preview.error = out.slice(1); showError(S.preview.error); }
+    return;
+  }
+  paintPlane($("sel-plane-canvas"), id, out);
+  if (!showFull) return;
+  paintPlane($("plane-dots"), id, out);
+  let msg = id ? `${planeName(id)} · ${(performance.now() - t0).toFixed(1)} ms/frame` : "make a plane on /planes to preview on its LEDs";
+  if ($("square-on").checked && performance.now() - lastSquare > 125) { // the square at ~8 fps: it's SQUARE_N² calls
+    lastSquare = performance.now();
+    const m = S.planeMaps.get(id);
+    const t1 = performance.now();
+    const sq = S.preview.square(SQUARE_N, t, m?.width ?? 100, m?.height ?? 100);
+    if (sq && !sq.startsWith("!")) {
+      paintSquare($("plane-square"), sq, SQUARE_N);
+      msg += ` · square ${(performance.now() - t1).toFixed(1)} ms`;
+    }
+    $("plane-perf").textContent = msg;
+  } else if (!$("square-on").checked) $("plane-perf").textContent = msg;
 }
 
 // ---------- mini previews ----------
@@ -806,6 +1086,17 @@ function drawMinis() {
     if (!code) { paintStrip(canvas, null, 1); continue; }
     const id = miniId(code);
     if (S.mini.errors.has(id)) { paintStrip(canvas, null, 1); canvas.title = S.mini.errors.get(id); continue; }
+    if (spec.plane) { // a plane line: the plane's dots
+      const key = `p|${id}|${spec.plane}|${JSON.stringify(spec.params || {})}`;
+      if (!frames.has(key)) {
+        S.mini.clear(id);
+        for (const [k, v] of Object.entries(spec.params || {})) if (v !== null && v !== undefined) S.mini.param(id, k, v);
+        const data = S.planeMaps.get(spec.plane)?.chans ? S.mini.planeRender(id, spec.plane, t) : "";
+        frames.set(key, data.startsWith("!") ? null : data);
+      }
+      paintPlane(canvas, spec.plane, frames.get(key), { dot: 1.5 * (window.devicePixelRatio || 1) });
+      continue;
+    }
     const count = Math.max(1, Math.min(2000, spec.count || 60));
     const key = `${id}|${count}|${spec.reversed ? 1 : 0}|${JSON.stringify(spec.params || {})}`;
     if (!frames.has(key)) {
@@ -838,27 +1129,40 @@ async function loadLibrary() {
 }
 
 function renderLibrary() {
-  const mine = S.library;
+  const all = S.library;
+  const planeKinds = new Set(["plane", "both"]);
+  // The all / strips / planes chip shows once there are plane patterns and enough patterns to want filtering.
+  const showFilter = all.some((p) => planeKinds.has(p.kind)) && all.length > 6;
+  $("library-filter").hidden = !showFilter;
+  const filter = showFilter ? S.libFilter : "all";
+  for (const b of $("library-filter").querySelectorAll("[data-filter]")) b.classList.toggle("on", b.dataset.filter === filter);
+  const mine = all.filter((p) => filter === "all" || (filter === "planes" ? planeKinds.has(p.kind) : p.kind !== "plane"));
   const current = S.sel?.source === "library" ? S.sel.name : null;
+  const icon = (p) => {
+    if (!planeKinds.has(p.kind)) return null;
+    const span = el("span", { title: p.kind === "both" ? "Plane pattern (also plays on strips)" : "Plane pattern: plays on planes" });
+    span.innerHTML = PLANE_ICON;
+    return span.firstChild;
+  };
   const item = (p) =>
     el("button", {
       class: `pe-item${p.name === current ? " current sel" : ""}`, type: "button",
       onclick: () => selectLibrary(p.name),
-      title: p.error ? p.error.message : `Select ${p.name}`,
-    }, p.name,
+      title: p.error ? p.error.message : `Select ${p.name}${planeKinds.has(p.kind) ? " (plane pattern)" : ""}`,
+    }, icon(p), p.name,
     p.name === current ? el("span", { class: "tag sel-on" }, "selected") : null,
     p.modified ? el("span", { class: "tag", title: "Your edited copy is used instead of the built-in" }, "edited") : null,
     p.error ? el("span", { class: "tag err" }, "error") : null);
   $("library-list").replaceChildren(
-    ...(mine.length ? mine.map(item) : [el("div", { class: "muted small" }, "Nothing saved yet.")]),
+    ...(mine.length ? mine.map(item) : [el("div", { class: "muted small" }, all.length ? "None of that kind." : "Nothing saved yet.")]),
   );
   // Narrow screens: the same library as a dropdown; picking a pattern selects it.
-  const label = (p) => `${p.name}${p.modified ? " (edited)" : ""}${p.error ? " (error)" : ""}`;
+  const label = (p) => `${planeKinds.has(p.kind) ? "▦ " : ""}${p.name}${p.modified ? " (edited)" : ""}${p.error ? " (error)" : ""}`;
   const options = [
     { value: "", label: "Library pattern…", disabled: true },
-    ...mine.map((p) => ({ value: p.name, label: label(p) })),
+    ...all.map((p) => ({ value: p.name, label: label(p) })),
   ];
-  syncSelect($("library-select"), options, current && mine.some((p) => p.name === current) ? current : "");
+  syncSelect($("library-select"), options, current && all.some((p) => p.name === current) ? current : "");
 }
 
 async function loadScenes() {
@@ -881,7 +1185,7 @@ function renderScenes() {
       }, "▶"),
       el("button", {
         class: `pe-item${sc.name === S.deckScene ? " current" : ""}`, type: "button",
-        title: `Stage on deck: ${sc.entries.map((e) => `${e.pattern} on ${e.targets.map(chName).join(", ")}`).join("; ")}`,
+        title: `Stage on deck: ${sc.entries.map((e) => `${e.pattern} on ${entryKeys(e).map(chName).join(", ")}`).join("; ")}`,
         onclick: () => stageScene(sc.name),
       }, sc.name, sc.active ? el("span", { class: "tag ok" }, "active") : null)));
   $("scene-list").replaceChildren(...(items.length ? items
@@ -902,7 +1206,7 @@ function stageScene(name) {
   if (!sc) return;
   S.deck = {};
   for (const e of sc.entries) {
-    for (const t of e.targets) {
+    for (const t of entryKeys(e)) {
       S.deck[t] = { pattern: e.pattern, code: null, params: { ...(e.params || {}) }, brightness: e.brightness ?? 1, from: `scene ${name}` };
     }
   }
@@ -928,7 +1232,7 @@ async function activateScene(name) {
 
 function saveDeck() {
   try {
-    const runIds = new Set(S.runs.map((r) => r.id));
+    const runIds = new Set([...S.runs, ...S.planeRuns].map((r) => r.id));
     localStorage.setItem(DECK_KEY, JSON.stringify({
       deck: S.deck, scene: S.deckScene,
       sent: [...S.sentCode].filter(([id]) => runIds.has(id) || !S.runs.length),
@@ -965,22 +1269,32 @@ function unstage(target) {
 function deckEntries() {
   const groups = new Map();
   const unsaved = [];
+  const planes = [];
   for (const [t, l] of Object.entries(S.deck)) {
     if (!l) continue;
     if (l.code) { unsaved.push(t); continue; }
+    if (isPlaneKey(t)) { // one entry per plane
+      const e = { plane: planeIdOf(t), pattern: l.pattern, params: { ...l.params } };
+      if ((l.brightness ?? 1) < 1) e.brightness = l.brightness;
+      planes.push(e);
+      continue;
+    }
     const key = JSON.stringify([l.pattern, paramsKey(l.params, schemaFor(l.pattern)), l.brightness ?? 1]);
     if (!groups.has(key)) groups.set(key, { targets: [], pattern: l.pattern, params: { ...l.params }, brightness: l.brightness ?? 1 });
     groups.get(key).targets.push(t);
   }
-  return { entries: [...groups.values()], unsaved };
+  return { entries: [...planes, ...groups.values()], unsaved };
 }
+
+// A scene entry's deck keys: its targets, or "plane:<id>".
+const entryKeys = (e) => (e.plane ? [PLANE_PREFIX + e.plane] : e.targets || []);
 
 // The deck is exactly this saved scene: the same lines, nothing more.
 function deckIsScene(name) {
   const sc = S.scenes.find((x) => x.name === name);
   if (!sc) return false;
   const want = {};
-  for (const e of sc.entries) for (const t of e.targets) want[t] = e;
+  for (const e of sc.entries) for (const t of entryKeys(e)) want[t] = e;
   const targets = new Set([...Object.keys(want), ...Object.keys(S.deck).filter((t) => S.deck[t])]);
   for (const t of targets) {
     const e = want[t];
@@ -994,7 +1308,7 @@ function deckIsScene(name) {
 const deckModified = () => !!S.deckScene && !deckIsScene(S.deckScene);
 
 function describeEntries(entries) {
-  return entries.map((e) => `• ${e.pattern} on ${e.targets.map(chName).join(", ")}` +
+  return entries.map((e) => `• ${e.pattern} on ${e.plane ? `plane ${planeName(e.plane)}` : e.targets.map(chName).join(", ")}` +
     (e.brightness < 1 ? ` at ${Math.round(e.brightness * 100)}%` : "")).join("\n");
 }
 
@@ -1013,7 +1327,8 @@ function sceneEntriesOrExplain() {
 
 // Scenes can't mix inside and outside lights unless they say zone "both".
 function zoneFor(entries, existing) {
-  const zones = new Set(entries.flatMap((e) => e.targets).map((t) => channel(t)?.zone).filter(Boolean));
+  const zones = new Set(entries.flatMap((e) => (e.plane ? Object.keys(S.planes.find((p) => p.id === e.plane)?.coverage || {}) : e.targets))
+    .map((t) => channel(t)?.zone).filter(Boolean));
   if (zones.size < 2) return existing?.zone ?? undefined;
   if (existing?.zone === "both") return "both";
   return confirm("This deck mixes inside and outside lights. Save the scene for both zones?") ? "both" : null;
@@ -1022,15 +1337,17 @@ function zoneFor(entries, existing) {
 async function storeScene(name, entries, existing) {
   const zone = zoneFor(entries, existing);
   if (zone === null) return false;
+  let res;
   try {
-    await api("PUT", `/scenes/${encodeURIComponent(name)}`, zone ? { entries, zone } : { entries });
+    res = await api("PUT", `/scenes/${encodeURIComponent(name)}`, zone ? { entries, zone } : { entries });
   } catch (e) {
     banner(`Scene not saved: ${e.message}`, "err");
     return false;
   }
   S.deckScene = name;
   saveDeck();
-  banner(`Saved scene ${name}.`, "ok", 2500);
+  if (res.warnings?.length) banner(`Saved scene ${name}. Heads up: ${res.warnings.join("; ")}.`, "warn", 8000);
+  else banner(`Saved scene ${name}.`, "ok", 2500);
   await loadScenes();
   renderBoard(true);
   return true;
@@ -1099,6 +1416,8 @@ async function loadControllers() {
 async function loadRuns() {
   await fresh("runs", () => api("GET", "/runs"), (res) => {
     S.runs = res instanceof Error ? [] : res.runs;
+    S.planeRuns = res instanceof Error ? [] : res.plane_runs || [];
+    S.superseded = res instanceof Error ? {} : res.superseded || {};
   });
 }
 
@@ -1115,13 +1434,18 @@ function channel(target) {
 }
 
 function chName(target) {
+  if (isPlaneKey(target)) return planeName(planeIdOf(target));
   const ch = channel(target);
   return ch?.name || ch?.segment_name || target;
 }
 
 function runOn(target) {
+  if (isPlaneKey(target)) return S.planeRuns.find((r) => r.plane === planeIdOf(target));
   return S.runs.find((r) => r.targets.includes(target));
 }
+
+// A deck key that can be sent: a strip on its board, or a plane that still exists.
+const usableKey = (key) => (isPlaneKey(key) ? S.planes.some((p) => p.id === planeIdOf(key)) : !!channel(key)?.on_board);
 
 // The deck line already matches what's playing on its strip (so Send would change nothing there).
 function lineMatches(target, line) {
@@ -1129,16 +1453,32 @@ function lineMatches(target, line) {
   if (!run || !line) return false;
   if (line.code ? run.pattern || S.sentCode.get(run.id) !== line.code : run.pattern !== line.pattern) return false;
   return sameParams(line.params, run.params, run.schema || schemaFor(line.pattern)) &&
-    sameLevel(line.brightness, channel(target)?.brightness);
+    sameLevel(line.brightness, isPlaneKey(target) ? run.brightness : channel(target)?.brightness);
 }
 
 function pendingTargets() {
-  return Object.keys(S.deck).filter((t) => S.deck[t] && channel(t)?.on_board && !lineMatches(t, S.deck[t]));
+  return Object.keys(S.deck).filter((t) => S.deck[t] && usableKey(t) && !lineMatches(t, S.deck[t]));
 }
+
+/** Planes covering a strip channel (staged on deck or playing): [{id, name, mapped, total}]. */
+function coveringPlanes(target) {
+  const out = [];
+  for (const p of S.planes) {
+    const cov = p.coverage?.[target];
+    if (!cov?.mapped) continue;
+    if (!S.deck[PLANE_PREFIX + p.id] && !S.planeRuns.some((r) => r.plane === p.id)) continue;
+    out.push({ id: p.id, name: p.name, mapped: cov.mapped, total: cov.total ?? channel(target)?.length });
+  }
+  return out;
+}
+
+const coverText = (c, strip = "") => `${c.name} covers ${c.mapped}${c.total ? ` of ${c.total}` : ""} LEDs${strip ? ` of ${strip}` : ""}; the plane pattern wins there`;
 
 function renderBoard(force = false) {
   const sig = JSON.stringify([S.online, S.controllers, S.runs.map((r) => [r.id, r.targets, r.pattern, r.scene, r.params, !!r.error]),
-    S.deck, S.deckScene, S.sel && [S.sel.source, S.sel.target, S.sel.name], [...S.sources.keys()].length, S.scenes.map((s) => s.name)]);
+    S.deck, S.deckScene, S.sel && [S.sel.source, S.sel.target, S.sel.name, S.kind], [...S.sources.keys()].length, S.scenes.map((s) => s.name),
+    S.planes.map((p) => [p.id, p.name, p.leds, p.rev]), S.planeRuns.map((r) => [r.id, r.plane, r.pattern, r.scene, r.params, r.brightness, !!r.error]),
+    S.superseded, S.planesOpen]);
   if (!force && sig === S.boardSig) return;
   S.boardSig = sig;
   const rows = [];
@@ -1147,6 +1487,21 @@ function renderBoard(force = false) {
   } else if (!S.controllers.length) {
     rows.push(el("div", { class: "board-empty" }, "No controllers."));
   } else {
+    if (S.planes.length) {
+      // Planes first, in a group that folds away (remembered).
+      const staged = S.planes.filter((p) => S.deck[PLANE_PREFIX + p.id]).length;
+      const playing = S.planes.filter((p) => S.planeRuns.some((r) => r.plane === p.id)).length;
+      const toggle = () => { S.planesOpen = !S.planesOpen; localStorage.setItem(PLANES_OPEN_KEY, S.planesOpen ? "1" : "0"); renderBoard(true); };
+      rows.push(el("div", {
+        class: "grp-head planes-head", role: "button", tabindex: 0, "aria-expanded": String(S.planesOpen),
+        title: S.planesOpen ? "Fold the planes away" : "Show the planes",
+        onclick: toggle, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } },
+      },
+      el("span", { class: "disclose", "aria-hidden": "true" }, S.planesOpen ? "▾" : "▸"),
+      el("strong", {}, "Planes"),
+      el("span", { class: "muted small" }, [plural(S.planes.length, "plane"), staged ? `${staged} on deck` : "", playing ? `${playing} playing` : ""].filter(Boolean).join(" · "))));
+      if (S.planesOpen) for (const p of S.planes) rows.push(planeRow(p));
+    }
     for (const c of S.controllers) {
       rows.push(el("div", { class: "grp-head" },
         el("strong", {}, c.id),
@@ -1169,6 +1524,68 @@ function renderBoard(force = false) {
   renderDeckHead();
   updateSendButton();
   ensureSources();
+}
+
+// A plane's row: its deck line (plane patterns only), the arrow, and what it plays now.
+function planeRow(p) {
+  const t = PLANE_PREFIX + p.id;
+  const line = S.deck[t];
+  const run = runOn(t);
+  const pending = line && !lineMatches(t, line);
+  const isSel = (S.sel?.source === "deck" || S.sel?.source === "live") && S.sel.target === t;
+  const placeable = !line && !!S.sel;
+  const slot = line
+    ? el("div", {
+        class: `dk staged${isSel && S.sel.source === "deck" ? " sel" : ""}`, role: "button", tabindex: 0,
+        title: `${line.pattern} · click to select it`,
+        onclick: (e) => { if (!e.target.closest("button")) selectDeck(t); },
+        onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); selectDeck(t); } },
+      },
+      el("div", { class: "dk-main" },
+        el("span", { class: "dk-name" }, line.pattern,
+          el("span", { class: "muted small" }, ` · ${line.from || "on deck"}`),
+          isSel && S.sel.source === "deck" ? el("span", { class: "tag sel-on" }, "selected") : null,
+          line.code ? el("span", { class: "tag warn dk-unsaved", title: "Unsaved code: Send plays it, but it can't go in a scene until it's saved to the library" }, "unsaved") : null,
+          (line.brightness ?? 1) < 1 ? el("span", { class: "muted small" }, ` · ${Math.round(line.brightness * 100)}%`) : null),
+        miniCanvas({ plane: p.id, pattern: line.code ? null : line.pattern, code: line.code, params: line.params }, "plane-mini")),
+      el("button", {
+        class: "btn btn-small btn-ghost dk-x", type: "button", title: `Empty ${p.name}'s deck line (Send leaves this plane alone)`,
+        "aria-label": `Empty ${p.name}'s deck line`, onclick: () => unstage(t),
+      }, "×"))
+    : el("div", {
+        class: `dk empty${placeable ? " placeable" : ""}`,
+        role: placeable ? "button" : undefined, tabindex: placeable ? 0 : undefined,
+        title: placeable ? `Put ${S.sel.name} on ${p.name}` : "Select a plane pattern first",
+        "aria-label": placeable ? `Put ${S.sel.name} on ${p.name}` : undefined,
+        onclick: placeable ? () => placeOn(t) : undefined,
+        onkeydown: placeable ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); placeOn(t); } } : undefined,
+      },
+      el("span", { class: "dk-blank" }, "empty"),
+      placeable ? el("span", { class: "dk-hint" }, `put ${S.sel.name} here`) : null);
+
+  const arrow = el("div", {
+    class: `dk-arrow${pending ? " on" : ""}`,
+    title: !line ? "Nothing on deck for this plane" : pending ? "Send changes this plane" : "Already playing",
+    "aria-hidden": "true",
+  }, pending ? "➜" : "→");
+
+  const chans = Object.keys(p.coverage || {}).length;
+  const light = el("div", { class: `pe-chan${isSel && S.sel.source === "live" ? " sel" : ""}`, title: `plane ${p.id}` },
+    el("span", { class: "pe-chan-text" },
+      el("span", { class: "pe-chan-name" }, p.name,
+        isSel && S.sel.source === "live" ? el("span", { class: "tag sel-on" }, "selected") : null),
+      run ? playingTag(run, t) : el("span", { class: "idle" }, "no plane pattern"),
+      miniCanvas({ plane: p.id, pattern: run?.pattern || null, code: run ? (run.pattern ? null : S.sentCode.get(run.id) ?? null) : null,
+        params: run?.params }, "live-bar plane-mini")),
+    el("span", { class: "meta" }, `${p.leds} LEDs · ${plural(chans, "strip")}${run && run.brightness < 1 ? ` · ${Math.round(run.brightness * 100)}%` : ""}`),
+    run ? el("button", {
+      class: "btn btn-small btn-ghost pe-stop", type: "button",
+      title: `Stop ${run.pattern || "editor code"} on ${p.name} (its LEDs go back to their strip patterns)`,
+      "aria-label": `Stop ${p.name}`,
+      onclick: () => stopPlane(run),
+    }, "×") : el("span", { class: "pe-stop-slot" }));
+
+  return el("div", { class: "dk-row plane-row", dataset: { target: t } }, slot, arrow, light);
 }
 
 function stripRow(ch) {
@@ -1195,7 +1612,8 @@ function stripRow(ch) {
           el("span", { class: "muted small" }, ` · ${line.from || "on deck"}`),
           isSel && S.sel.source === "deck" ? el("span", { class: "tag sel-on" }, "selected") : null,
           line.code ? el("span", { class: "tag warn dk-unsaved", title: "Unsaved code: Send plays it, but it can't go in a scene until it's saved to the library" }, "unsaved") : null,
-          (line.brightness ?? 1) < 1 ? el("span", { class: "muted small" }, ` · ${Math.round(line.brightness * 100)}%`) : null),
+          (line.brightness ?? 1) < 1 ? el("span", { class: "muted small" }, ` · ${Math.round(line.brightness * 100)}%`) : null,
+          ...coveringPlanes(t).map((c) => el("span", { class: "tag cover", title: coverText(c) }, `${c.name}: ${c.mapped} LEDs`))),
         miniCanvas({ pattern: line.code ? null : line.pattern, code: line.code, params: line.params, count: ch.length, reversed: ch.reversed })),
       el("button", {
         class: "btn btn-small btn-ghost dk-x", type: "button", title: `Empty ${name}'s deck line (Send leaves this strip alone)`,
@@ -1223,6 +1641,8 @@ function stripRow(ch) {
       el("span", { class: "pe-chan-name" }, name,
         isSel && S.sel.source === "live" ? el("span", { class: "tag sel-on" }, "selected") : null),
       run ? playingTag(run, t) : el("span", { class: "idle" }, usable ? "off" : ""),
+      S.superseded[t] ? el("span", { class: "idle", title: "A plane pattern plays on these LEDs of this strip; the strip pattern keeps the rest" },
+        `plane pattern on ${S.superseded[t]} LEDs`) : null,
       run ? miniCanvas({ pattern: run.pattern, code: run.pattern ? null : S.sentCode.get(run.id) ?? null, params: run.params, count: ch.length, reversed: ch.reversed }, "live-bar") : null),
     el("span", { class: "meta" }, usable
       // a linked Govee white segment makes the channel RGBW too
@@ -1255,7 +1675,7 @@ function renderDeckHead() {
   const modified = deckModified();
   const label = $("deck-scene");
   label.replaceChildren(...(name
-    ? [el("span", {}, "scene: "), el("strong", {}, name), modified ? el("span", { class: "deck-mod" }, " · modified") : null]
+    ? [el("span", {}, "scene: "), el("strong", {}, name), modified ? el("span", { class: "deck-mod" }, " · modified") : ""]
     : [Object.keys(S.deck).length ? "not a saved scene" : ""]));
   const any = Object.values(S.deck).some(Boolean);
   $("scene-save-btn").disabled = !S.online || !name || !modified;
@@ -1264,7 +1684,7 @@ function renderDeckHead() {
   $("scene-delete-btn").disabled = !S.online || !name;
   $("scene-delete-btn").title = name ? `Delete scene ${name}` : "";
   $("deck-clear-btn").disabled = !any && !name;
-  $("stop-all-btn").disabled = !S.online || !S.runs.length;
+  $("stop-all-btn").disabled = !S.online || !(S.runs.length || S.planeRuns.length);
 }
 
 function updateSendButton() {
@@ -1275,7 +1695,7 @@ function updateSendButton() {
   const scene = S.deckScene && !deckModified() ? S.deckScene : null;
   btn.title = !Object.values(S.deck).some(Boolean) ? "Nothing on deck"
     : !n ? "Everything on deck is already playing"
-    : scene ? `Plays scene ${scene} (${plural(n, "strip")} change)` : `Plays the deck on ${plural(n, "strip")}`;
+    : scene ? `Plays scene ${scene} (${plural(n, "line")} change)` : `Plays the deck on ${plural(n, "line")}`;
 }
 
 // ---------- Send / Stop ----------
@@ -1296,7 +1716,19 @@ async function send() {
     }
   } else {
     const groups = new Map();
-    for (const t of targets) {
+    for (const t of targets.filter(isPlaneKey)) { // plane lines: one plane run each
+      const l = S.deck[t];
+      const body = { plane: planeIdOf(t), params: l.params || {}, brightness: l.brightness ?? 1 };
+      if (l.code) body.source = l.code;
+      else body.pattern = l.pattern;
+      try {
+        const run = await api("POST", "/runs", body);
+        if (l.code) S.sentCode.set(run.id, l.code);
+      } catch (e) {
+        errors.push(`${l.pattern} on ${chName(t)}: ${e.message}`);
+      }
+    }
+    for (const t of targets.filter((x) => !isPlaneKey(x))) {
       const l = S.deck[t];
       const key = JSON.stringify([l.pattern, l.code, paramsKey(l.params, schemaFor(l.pattern)), l.brightness ?? 1]);
       if (!groups.has(key)) groups.set(key, { line: l, targets: [] });
@@ -1315,9 +1747,14 @@ async function send() {
       }
     }
   }
-  if (errors.length) banner(`Not everything started: ${errors.join("; ")}`, "err");
-  else banner(scene ? `Playing scene ${scene}.` : `Sent to ${plural(targets.length, "strip")}.`, "ok", 2000);
   await refreshLive();
+  // The overlap note: strips the deck sent that a plane covers (the plane pattern wins on those LEDs).
+  const covered = targets.filter((t) => !isPlaneKey(t)).flatMap((t) => coveringPlanes(t).map((c) => coverText(c, chName(t))));
+  const sentWhat = [plural(targets.filter((t) => !isPlaneKey(t)).length, "strip"), plural(targets.filter(isPlaneKey).length, "plane")]
+    .filter((x) => !x.startsWith("0 ")).join(" and ");
+  if (errors.length) banner(`Not everything started: ${errors.join("; ")}`, "err");
+  else if (covered.length) banner(`${scene ? `Playing scene ${scene}` : `Sent to ${sentWhat}`}. Heads up: ${covered.join("; ")}.`, "warn", 8000);
+  else banner(scene ? `Playing scene ${scene}.` : `Sent to ${sentWhat}.`, "ok", 2000);
   saveDeck();
 }
 
@@ -1325,6 +1762,16 @@ async function send() {
 async function stopTargets(targets) {
   try {
     await api("POST", "/stop", { targets });
+  } catch (e) {
+    banner(`Could not stop: ${e.message}`, "err");
+  }
+  await refreshLive();
+}
+
+// Stop a plane's plane run: its LEDs go back to whatever their strips play.
+async function stopPlane(run) {
+  try {
+    await api("DELETE", `/runs/${encodeURIComponent(run.id)}`);
   } catch (e) {
     banner(`Could not stop: ${e.message}`, "err");
   }
@@ -1401,9 +1848,11 @@ async function refreshLive() {
   renderBoard(true);
 }
 
+let pollCount = 0;
 async function poll() {
   await pollStatus();
-  await Promise.all([loadControllers(), loadRuns(), loadScenes()]);
+  // Planes change rarely: every 5th poll (their LED maps only when a plane's rev moves).
+  await Promise.all([loadControllers(), loadRuns(), loadScenes(), ++pollCount % 5 === 0 ? loadPlanes() : null]);
   renderBoard();
 }
 
@@ -1457,7 +1906,27 @@ async function bootstrap() {
     timer = setTimeout(compilePreview, 250);
   });
 
-  $("new-btn").addEventListener("click", newPattern);
+  $("new-btn").addEventListener("click", (e) => { e.stopPropagation(); toggleNewMenu(); });
+  $("new-menu").addEventListener("click", (e) => { const b = e.target.closest("[data-new]"); if (b) newPattern(b.dataset.new); });
+  $("new-menu").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); toggleNewMenu(false); $("new-btn").focus(); } });
+  document.addEventListener("click", (e) => { if (!$("new-menu").hidden && !e.target.closest(".new-wrap")) toggleNewMenu(false); });
+  $("library-filter").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-filter]");
+    if (!b) return;
+    S.libFilter = b.dataset.filter;
+    try { localStorage.setItem(LIB_FILTER_KEY, S.libFilter); } catch { /* storage unavailable */ }
+    renderLibrary();
+  });
+  $("square-on").addEventListener("change", () => {
+    try { localStorage.setItem(SQUARE_KEY, $("square-on").checked ? "1" : "0"); } catch { /* storage unavailable */ }
+    updatePreviewMode();
+  });
+  $("preview-plane").addEventListener("change", (e) => { S.previewPlane = e.target.value; });
+  try {
+    S.planesOpen = localStorage.getItem(PLANES_OPEN_KEY) !== "0";
+    S.libFilter = localStorage.getItem(LIB_FILTER_KEY) || "all";
+    $("square-on").checked = localStorage.getItem(SQUARE_KEY) !== "0";
+  } catch { /* storage unavailable */ }
   $("open-editor-btn").addEventListener("click", openEditor);
   $("ask-ai-btn").addEventListener("click", () => toggleWiz());
   $("wiz").addEventListener("submit", sendWiz);
@@ -1478,6 +1947,7 @@ async function bootstrap() {
   // Esc: the editor keeps its own; the ✨ Ask AI box keeps its own (it stops propagation); otherwise deselect.
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (!$("new-menu").hidden) { toggleNewMenu(false); return; }
     if (modalOpen()) { closeEditor(); return; }
     if (!$("wiz").hidden) return;
     deselect();
@@ -1543,7 +2013,8 @@ async function bootstrap() {
     banner,
   }).then((enabled) => { $("ask-ai-btn").hidden = !enabled; });
 
-  await Promise.all([loadLibrary(), poll(), loadExamples()]);
+  await Promise.all([loadLibrary(), poll(), loadExamples(), loadPlanes()]);
+  for (const id of S.planeMaps.keys()) pushPlaneToLua(id);
   renderScenes();
   renderBoard(true);
   setInterval(poll, POLL_MS);

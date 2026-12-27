@@ -194,6 +194,7 @@ function renderPlaneList() {
     const sub = [`${fmt(p.width, 0)}×${fmt(p.height, 0)} cm`, `${p.leds} LEDs`];
     if (p.warnings) sub.push(`<span class="warn">${p.warnings} warning${p.warnings > 1 ? "s" : ""}</span>`);
     if (p.testing) sub.push(`<span class="live">on lights</span>`);
+    if (p.playing) sub.push(`<span class="live" title="A plane pattern plays on this plane (Interface → Planes)">▶ ${esc(p.playing)}</span>`);
     return `<li><button type="button" data-plane="${esc(p.id)}" class="${S.plane?.id === p.id ? "on" : ""}">
       <span class="pl-name">${esc(p.name)}</span><span class="pl-sub">${sub.join(" · ")}</span></button></li>`;
   }).join("");
@@ -1829,6 +1830,56 @@ function initEditor() {
   });
 }
 
+// ---------- shader <-> library ----------
+
+let libraryPlanes = []; // library patterns that define plane()
+let shaderFrom = ""; // the library pattern the drawer's code came from (the default name for Save to library)
+
+async function loadLibraryList() {
+  try {
+    const res = await api("GET", "/patterns");
+    libraryPlanes = res.patterns.filter((p) => p.kind === "plane" || p.kind === "both").map((p) => p.name);
+  } catch { return; }
+  const sel = $("library-select");
+  sel.innerHTML = `<option value="">${libraryPlanes.length ? "Load from library…" : "No plane patterns in the library yet"}</option>`
+    + libraryPlanes.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+}
+
+$("library-select").addEventListener("change", async (e) => {
+  const name = e.target.value;
+  e.target.value = "";
+  if (!name || !editor) return;
+  if (editor.getValue().trim() && !confirm(`Replace the drawer's code with ${name} from the library?`)) return;
+  try {
+    const p = await api("GET", `/patterns/${encodeURIComponent(name)}`);
+    S.preview.values = {};
+    editor.setValue(p.source);
+    shaderFrom = name;
+    banner(`Loaded ${name}. Edits stay in this plane's scratch copy until you Save to library.`, "ok", 3500);
+  } catch (err) {
+    banner(`Couldn't load ${name}: ${err.message}`);
+  }
+});
+
+$("lib-save-btn").addEventListener("click", async () => {
+  if (!editor || !S.preview.ok) { banner("Fix the shader first: it doesn't compile."); return; }
+  const first = (editor.getValue().split("\n").find((l) => l.trim().startsWith("--")) || "").replace(/^\s*-+\s*/, "");
+  const guess = shaderFrom || first.toLowerCase().match(/[a-z0-9]+/g)?.slice(0, 2).join("-") || `${S.plane?.id || "plane"}-pattern`;
+  const name = (prompt("Save to the library as (lowercase letters, digits, - and _):", guess) || "").trim();
+  if (!name) return;
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) { banner("Pattern names use lowercase letters, digits, - and _."); return; }
+  try {
+    const existing = await api("GET", "/patterns").then((r) => r.patterns.find((p) => p.name === name)).catch(() => null);
+    if (existing && !confirm(`A pattern named ${name} exists. Replace it?`)) return;
+    await api("PUT", `/patterns/${encodeURIComponent(name)}`, { source: editor.getValue() });
+    shaderFrom = name;
+    banner(`Saved ${name} to the library: it's on the Interface page now, ready for the deck and scenes.`, "ok", 4000);
+    loadLibraryList();
+  } catch (err) {
+    banner(`Not saved: ${err.message}`);
+  }
+});
+
 function loadShader() {
   if (!editor || !S.plane) return;
   const sh = S.plane.shader || { source: "", params: {} };
@@ -2135,6 +2186,7 @@ async function main() {
   if (first) await openPlane(first.id);
   else { renderInspector(); $("new-plane-form").hidden = false; }
   initPreview().catch((e) => showShaderError(`Preview unavailable: ${e.message}`));
+  loadLibraryList();
   setInterval(poll, POLL_MS);
   setInterval(loadControllers, 30000);
 }

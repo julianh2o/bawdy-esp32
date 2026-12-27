@@ -86,6 +86,10 @@
         <div class="pl-shader-head">
           <button type="button" id="shader-toggle" class="linklike" aria-expanded="true"><h2 id="shader-heading">Shader</h2></button>
           <select id="example-select" aria-label="Load an example"><option value="">Examples…</option></select>
+          <span class="pl-shader-lib">
+            <select id="library-select" aria-label="Load a plane pattern from the library" title="Plane patterns from the library (the ones Interface shows with the plane icon)"><option value="">Load from library…</option></select>
+            <button type="button" class="btn btn-small" id="lib-save-btn" title="Save this shader as a library pattern, so it can go on deck and in scenes">Save to library…</button>
+          </span>
           <label class="switch small" title="Animate the preview on the canvas"><input type="checkbox" id="preview-on" checked> Preview</label>
           <label class="switch small" title="Dim red on the plane's strips where no LED is mapped (while sending)"><input type="checkbox" id="show-unmapped"> Show unmapped</label>
           <span class="spacer"></span>
@@ -106,6 +110,6 @@
   </main>
 
   <input type="file" id="guide-file" accept="image/jpeg,image/png,image/webp" hidden>
-  <script type="module" src="/js/planes.js?v=6"></script>
+  <script type="module" src="/js/planes.js?v=7"></script>
 </body>
 </html>
