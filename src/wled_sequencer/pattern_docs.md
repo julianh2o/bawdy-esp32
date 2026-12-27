@@ -68,6 +68,14 @@ curl -s -X DELETE $API/values/audio.level
 - An unset key gives the param's `default` (or `nil`). Values live in memory only and reset when lightd restarts.
 - Keys are 1-64 characters from letters, digits, `_`, `.`, `:` and `-`.
 
+## Planes (2D, by position)
+
+Some walls are mapped as **planes** (the `/planes` page): every LED there has an x, y position. A plane pattern
+defines `plane(x, y, t, p, n)` instead of `pixel()`: `x`, `y` are 0..1 with y down, `n` is the LED's index on its strip,
+and `p.width` / `p.height` are the plane's size in cm (reserved: don't name a param `width` or `height`). Try one with
+`POST /engine/api/planes/<id>/test {"source": "..."}` and stop it with `DELETE` on the same path; the strips go back to
+what they were playing. `GET /engine/api/planes` lists the planes. Planes can't be used in scenes yet.
+
 ## More
 
 - Driving the lights (runs, scenes, brightness, output switch): `API.md` in the repo, github.com/julianh2o/bawdy-esp32.

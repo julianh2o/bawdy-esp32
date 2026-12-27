@@ -284,6 +284,8 @@ class SequencerHandler(BaseHTTPRequestHandler):
             target = static_dir / "config.html"  # controller setup
         elif path == "/logs":
             target = static_dir / "logs.html"  # lightd's recent log
+        elif path == "/planes":
+            target = static_dir / "planes.html"  # 2D LED maps: place LEDs over a photo, try 2D shaders on them
         elif path == "/wand":
             target = static_dir / "wand.html"  # magic wand: phone motion launches shockwaves along strips
         else:

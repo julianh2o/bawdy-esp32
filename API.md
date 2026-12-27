@@ -20,6 +20,7 @@ contract, helpers, params, sandbox rules, common mistakes, examples, and the che
 - **API value**: a key/value pair stored in lightd (in memory) and set over REST, e.g. live audio levels. Patterns
   read them through `type = "api"` params. See [Live values](#live-values-api-params).
 - **Output switch**: when off, nothing is sent and the boards show their own WLED effects.
+- **Plane**: a 2D map of LEDs on a flat surface, for patterns that work by position. See [Planes](#planes-planes-2d-led-maps).
 
 ## Common calls
 
@@ -193,5 +194,76 @@ Any program can launch a wave the same way:
 curl -X POST $API/runs -d '{"targets": ["wled_01/1"], "pattern": "wand"}'
 curl -X PUT $API/values/wand.waves -d "{\"value\": [{\"t0\": $(date +%s.%N), \"dir\": 1, \"speed\": 1, \"hue\": 0.8, \"chaos\": 0, \"seed\": 1}]}"
 ```
+
+## Planes (`/planes`): 2D LED maps
+
+A **plane** is a flat surface (a wall, the garage door) with a size in cm. Its items place LEDs on it, so a pattern
+can light them by position. The editor is the web UI's `/planes` page (linked from `/config`). Everything it does is
+an API call, so an agent can build and fix planes as well.
+
+- Coordinates are in **cm**, with the origin at the top left and **y down**. `index` is the LED number a pattern sees
+  as `n` (after the channel's `reversed` flag).
+- Item `led`: `{kind: "led", target, index, x, y}`.
+- Item `run`: `{kind: "run", target, start, count, points: [[x, y], ...], layout, spacing, offset, reverse}`. That's
+  `count` LEDs from index `start` along a polyline (2+ points; corners are fine).
+  - `layout: "spacing"` puts LED k at `offset + k * spacing` cm along the path. The default spacing is 1.667 cm
+    (60/m). LEDs past the end of the path sit on its last point, with an `overflow` warning.
+  - `layout: "fit"` spreads `count` LEDs evenly from the first point to the last.
+  - `reverse: true` puts index `start` at the path's end.
+- Optional item fields: `label`, `hidden`, `locked`, `source`, `confidence`. The last two are there so camera-mapped
+  LEDs can say where they came from.
+- Every change bumps the plane's `rev`. Send `rev` with a write to get a 409 if someone changed the plane meanwhile.
+  The last 50 revisions are kept and can be restored.
+- The data lives in `planes.json` (`PLANES_FILE`). Guide photos and history go in the `planes/` folder next to it.
+
+| Call | Does |
+|------|------|
+| `GET /planes` | List: size, rev, item and LED counts, warnings, coverage per channel, whether a test is running |
+| `POST /planes {name, width, height, id?, items?, shader?}` | Create (id from the name when not given) |
+| `GET /planes/<id>[?map=1]` | The plane: items, guide, shader, `test`. `?map=1` adds the resolved map |
+| `PATCH /planes/<id> {name?, width?, height?, items?, guide?, shader?, rev?}` | Change any of these. `items` replaces the whole list; ids you send are kept |
+| `DELETE /planes/<id>` | Delete the plane and its guide photo (its history stays on disk) |
+| `PUT /planes/<id>/guide` (raw JPEG/PNG/WebP body, < 25 MB) | Set the guide photo. It's placed at 0,0 at plane width; the pixel size is recorded |
+| `GET` / `DELETE /planes/<id>/guide` | The photo itself / remove it. Move it with `PATCH {guide: {x, y, width, rotation, opacity, locked, visible}}` (rotation in degrees about its centre) |
+| `POST /planes/<id>/items {...item}` or `{items: [...], rev?}` | Add items. Returns `added` (the new ids) |
+| `PUT /planes/<id>/items {items, rev}` | Replace all items |
+| `PATCH` / `DELETE /planes/<id>/items/<item>` | Change one item (any fields but `kind`) / remove it |
+| `GET /planes/<id>/map[?format=csv]` | Every mapped LED `{target, index, x, y, item}` plus `warnings` and `coverage` |
+| `POST /planes/<id>/highlight {items? \| leds?: [[target, index], ...], color?: "#ffffff", seconds?: 3}` | Light just those LEDs (all mapped LEDs when neither is given), then give the strips back |
+| `DELETE /planes/<id>/highlight` | End it early |
+| `POST /planes/<id>/test {source \| pattern, params?, show_unmapped?}` | Play a pattern on the plane (see below) |
+| `GET` / `PATCH {params?, show_unmapped?}` / `DELETE /planes/<id>/test` | Read / change live / stop and give the strips back |
+| `POST /planes/<id>/test/heartbeat` | Keep a test alive. With no heartbeat for 10 minutes it ends by itself |
+| `GET /planes/<id>/history`, `POST /planes/<id>/history/<rev>/restore` | Revisions / roll back (as a new rev) |
+
+Warnings in the map:
+- `overlap`: the same LED is mapped twice. The later item wins.
+- `out_of_range`: the index is past the channel's length.
+- `unknown_target`: lightd has no such channel.
+- `overflow`: a spacing run is longer than its path.
+
+**Plane tests borrow channels; they don't stop runs.** A test (and a highlight) renders on top of the channels its
+plane touches. The runs and scenes underneath keep their ids and params and are simply visible again when the test
+ends. Unmapped LEDs on borrowed channels are dark, or dim red with `show_unmapped`. Starting a run or a scene on a
+channel, `/stop`, or `/blackout` takes the channel back from a test. Two planes can't test on the same channel (409).
+Tests are never saved and don't survive a restart. `GET /runs` lists them under `overlays`, and `GET /status` counts
+them. Editing a plane while its test runs updates the test.
+
+The Lua for a plane defines `plane(x, y, t, p, n)` (x and y in 0..1, `n` = the LED's index on its strip). A
+`pixel(n, t, p)` pattern plays too, on the mapped LEDs. `p.width` and `p.height` are the plane's size in cm, so they
+are reserved names, like `p.strip`.
+
+```lua
+params = { speed = { default = 40, min = 0, max = 200 } }   -- cm per second
+function plane(x, y, t, p, n)                                 -- rings growing from the centre, round in real cm
+  local dx, dy = (x - 0.5) * p.width, (y - 0.5) * p.height
+  local k = 0.5 + 0.5 * math.cos((math.sqrt(dx * dx + dy * dy) - t * p.speed) / 60 * 6.2832)
+  return hsv(0.75, 0.6, k * k)
+end
+```
+
+Mapping a plane with a camera (planned): light LEDs with `highlight` (or a future coded-blink `probe` call), find
+them in photos, map the photo onto the plane with a homography from its 4 corners, then bulk-`POST` the results as
+`led` items with `source: "camera"`.
 
 More detail: `REFACTOR.md` (design and full endpoint list).

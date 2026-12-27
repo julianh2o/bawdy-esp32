@@ -12,6 +12,12 @@
 -- p.strip / p.strips: which strip of its run this is (0-based) and how many strips the run drives, set by the host
 -- for every channel it renders (0 and 1 when there's no host value, e.g. the editor preview). Use them to offset
 -- or vary a pattern per strip, e.g. t + hash(p.strip) * 10. Not stable: the numbering follows the run's target order.
+--
+-- Planes (2D LED maps, tried out from the /planes page): a pattern may define
+--   function plane(x, y, t, p, n) return r, g, b, w end   -- x, y: 0..1 on the plane (y down), n: LED index on its strip
+-- instead of (or as well as) pixel(). p.width / p.height are the plane's size in cm (reserved, like p.strip: don't
+-- name a param width or height). On a plane, plane() wins;
+-- a pixel()-only pattern still plays there, on the mapped LEDs. Unmapped LEDs on a plane's channels stay dark.
 
 local M = {}
 
@@ -116,8 +122,8 @@ function M.compile(source)
   if not chunk then return nil, err end
   local ok, e = budgeted(chunk)
   if not ok then return nil, tostring(e) end
-  if type(env.pixel) ~= "function" then
-    return nil, "pattern must define function pixel(n, t, p)"
+  if type(env.pixel) ~= "function" and type(env.plane) ~= "function" then
+    return nil, "pattern must define function pixel(n, t, p) (or plane(x, y, t, p, n) for planes)"
   end
   return env
 end
@@ -198,12 +204,32 @@ end
 local function hex3(r, g, b) return format("%02x%02x%02x", r, g, b) end
 local function hex4(r, g, b, w) return format("%02x%02x%02x%02x", r, g, b, w) end
 
+-- r, g, b[, w] from a pattern -> one encoded pixel. Errors (BAD_RETURN) on anything but numbers.
+local function encode(r, g, b, w, rgbw, fmt)
+  if type(r) ~= "number" or type(g) ~= "number" or type(b) ~= "number" or (w ~= nil and type(w) ~= "number") then
+    error(BAD_RETURN, 0)
+  end
+  if w == nil then
+    w = 0
+    if rgbw then -- white extraction: the part common to r, g and b goes to the white chip
+      r, g, b = clamp(r), clamp(g), clamp(b)
+      w = math.min(r, g, b)
+      r, g, b = r - w, g - w, b - w
+    end
+  end
+  if rgbw then
+    return fmt(to_byte(r), to_byte(g), to_byte(b), to_byte(w))
+  end
+  return fmt(to_byte(r + w), to_byte(g + w), to_byte(b + w))
+end
+
 local function loop(env, count, t, p, reversed, rgbw, fmt)
   env.COUNT = count
   env.WHITE = rgbw and true or false
   local pixel = env.pixel
+  if type(pixel) ~= "function" then error("this pattern only defines plane(): it plays on planes", 0) end
   local out = {}
-  for i = 0, count - 1 do
+  for i = 0, count - 1 do -- encode() inlined: this is the hot path for every run
     local n = reversed and (count - 1 - i) or i
     local r, g, b, w = pixel(n, t, p)
     if type(r) ~= "number" or type(g) ~= "number" or type(b) ~= "number" or (w ~= nil and type(w) ~= "number") then
@@ -226,6 +252,30 @@ local function loop(env, count, t, p, reversed, rgbw, fmt)
   return concat(out)
 end
 
+-- A plane's channel: xs[n + 1], ys[n + 1] are LED n's position (0..1) or false when it isn't mapped.
+-- unmapped (0..1, optional): red level for unmapped LEDs, so gaps in a mapping show up; nil = dark.
+local function plane_loop(env, count, xs, ys, t, p, reversed, rgbw, fmt, unmapped)
+  env.COUNT = count
+  env.WHITE = rgbw and true or false
+  local plane, pixel = env.plane, env.pixel
+  if type(plane) ~= "function" then plane = nil end
+  local dark = rgbw and fmt(0, 0, 0, 0) or fmt(0, 0, 0)
+  if unmapped then dark = encode(unmapped, 0, 0, 0, rgbw, fmt) end
+  local out = {}
+  for i = 0, count - 1 do
+    local n = reversed and (count - 1 - i) or i
+    local x = xs[n + 1]
+    if x then
+      local r, g, b, w
+      if plane then r, g, b, w = plane(x, ys[n + 1], t, p, n) else r, g, b, w = pixel(n, t, p) end
+      out[i + 1] = encode(r, g, b, w, rgbw, fmt)
+    else
+      out[i + 1] = dark
+    end
+  end
+  return concat(out)
+end
+
 -- One channel's frame as a byte string: returns true, data or false, error.
 -- 3 bytes per pixel (r, g, b with w added in), or 4 (r, g, b, w) when rgbw is true.
 function M.render(env, count, t, p, reversed, rgbw)
@@ -235,6 +285,15 @@ end
 -- Same, as a hex string ("rrggbb" or "rrggbbww" per pixel); used by the browser, which can't take binary strings.
 function M.render_hex(env, count, t, p, reversed, rgbw)
   return budgeted(loop, env, count, t, p, reversed, rgbw, rgbw and hex4 or hex3)
+end
+
+-- A plane's channel (see plane_loop), as bytes / as hex for the browser.
+function M.render_plane(env, count, xs, ys, t, p, reversed, rgbw, unmapped)
+  return budgeted(plane_loop, env, count, xs, ys, t, p, reversed, rgbw, char, unmapped)
+end
+
+function M.render_plane_hex(env, count, xs, ys, t, p, reversed, rgbw, unmapped)
+  return budgeted(plane_loop, env, count, xs, ys, t, p, reversed, rgbw, rgbw and hex4 or hex3, unmapped)
 end
 
 return M
