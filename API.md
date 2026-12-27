@@ -39,8 +39,10 @@ curl https://lights.julianverse.net/clock   # current Unix time, 2 decimals, pla
 curl -X POST $API/runs -H 'Content-Type: application/json' \
   -d '{"targets": ["wled_01/1", "wled_01/2"], "pattern": "solid", "params": {"color": "#ff4000"}}'
 
-curl -X PATCH  $API/runs/<id> -d '{"params": {"speed": 0.5}}'   # change params live
+curl -X PATCH  $API/runs/<id> -d '{"params": {"speed": 0.5}}'   # change params (or "brightness") live
 curl -X DELETE $API/runs/<id>                                   # stop one run (its channels go black)
+curl -X POST $API/runs -H 'Content-Type: application/json' \
+  -d '{"plane": "laser-wall", "pattern": "rings"}'              # play on a plane's mapped LEDs (see Planes)
 curl -X POST   $API/stop -d '{"targets": ["wled_01/2"]}'                 # stop just these channels; the rest of their runs keep playing
 curl -X POST   $API/blackout                                    # stop everything
 
@@ -218,9 +220,9 @@ an API call, so an agent can build and fix planes as well.
 
 | Call | Does |
 |------|------|
-| `GET /planes` | List: size, rev, item and LED counts, warnings, coverage per channel, whether a test is running |
+| `GET /planes` | List: size, rev, item and LED counts, warnings, coverage per channel, whether a test is running, what's `playing` |
 | `POST /planes {name, width, height, id?, items?, shader?}` | Create (id from the name when not given) |
-| `GET /planes/<id>[?map=1]` | The plane: items, guide, shader, `test`. `?map=1` adds the resolved map |
+| `GET /planes/<id>[?map=1]` | The plane: items, guide, shader, `test`, `run`. `?map=1` adds the resolved map |
 | `PATCH /planes/<id> {name?, width?, height?, items?, guide?, shader?, rev?}` | Change any of these. `items` replaces the whole list; ids you send are kept |
 | `DELETE /planes/<id>` | Delete the plane and its guide photo (its history stays on disk) |
 | `PUT /planes/<id>/guide` (raw JPEG/PNG/WebP body, < 25 MB) | Set the guide photo. It's placed at 0,0 at plane width; the pixel size is recorded |
@@ -248,6 +250,41 @@ ends. Unmapped LEDs on borrowed channels are dark, or dim red with `show_unmappe
 channel, `/stop`, or `/blackout` takes the channel back from a test. Two planes can't test on the same channel (409).
 Tests are never saved and don't survive a restart. `GET /runs` lists them under `overlays`, and `GET /status` counts
 them. Editing a plane while its test runs updates the test.
+
+### Plane runs: playing for real (`POST /runs {"plane": ...}`)
+
+A **plane run** is the durable version of a test: it plays on the plane's mapped LEDs and survives a restart, like a
+strip run. Send `plane` (the plane's id) instead of `targets`, plus `pattern` or `source` and optional `params` and
+`brightness`. The code must define `plane()`; a plain `pixel()` pattern can play on a test but not in a plane run.
+
+```sh
+curl -X POST $API/runs -H 'Content-Type: application/json' \
+  -d '{"plane": "laser-wall", "pattern": "rings", "params": {"speed": 40}}'
+curl -X PATCH  $API/runs/<plane-run-id> -d '{"params": {"speed": 10}, "brightness": 0.6}'   # by its run id
+curl -X DELETE $API/runs/<plane-run-id>
+```
+
+- Plane runs **composite per LED**: on each channel they take only the LEDs the plane maps, and the channel's strip
+  run (if any) keeps the rest. That's what makes them different from tests and highlights, which are overlays that
+  cover everything. Tests and highlights still render over plane runs.
+- `GET /runs` lists them under `plane_runs`, and `superseded` reports `{channel: n}` where a plane run takes n LEDs
+  away from a strip run playing there. `GET /status` counts them in `plane_runs` and includes their errors. A plane
+  run can also be read, patched and stopped at `/runs/<id>` by its own id.
+- Starting a plane run replaces what that plane played before. Two planes that map the same LED may run at once;
+  the newer plane run wins on the shared LEDs.
+- `/stop` with one of the plane run's channels takes that channel out of the plane run; it stays out even when the
+  plane is edited. Editing the plane (or the boards' channels changing) moves the run's LEDs along live; deleting
+  the plane stops its run. `GET /planes` shows what's `playing` per plane, and `GET /planes/<id>` includes the
+  plane's `run`.
+- Scenes can mix both kinds of entry: `{"plane": "laser-wall", "pattern": "rings", "params": {...}, "brightness":
+  0.6}` next to normal `targets` entries. A plane entry must use a saved library pattern with `plane()`; a plane
+  can appear in only one entry. For the inside/outside zone check a plane entry counts as every channel its plane
+  maps. `PUT /scenes` returns `warnings` when plane entries share channels with strip entries (allowed — the plane
+  wins on its mapped LEDs); `GET /scenes` marks a scene active when its plane runs play.
+- Plane shaders from before this feature are copied into the pattern library once at startup (named after the
+  shader's first comment line), so plane patterns are managed like any other library pattern. `GET /patterns`
+  items and `PUT /patterns/<name>` report each pattern's `kind`: `strip` (only `pixel()`), `plane` (only
+  `plane()`) or `both`.
 
 The Lua for a plane defines `plane(x, y, t, p, n)` (x and y in 0..1, `n` = the LED's index on its strip). A
 `pixel(n, t, p)` pattern plays too, on the mapped LEDs. `p.width` and `p.height` are the plane's size in cm, so they
