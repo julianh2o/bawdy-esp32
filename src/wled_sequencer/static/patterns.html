@@ -11,7 +11,7 @@
   <meta name="theme-color" content="#202145">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
   <link rel="stylesheet" href="/css/config.css">
-  <link rel="stylesheet" href="/css/patterns.css">
+  <link rel="stylesheet" href="/css/patterns.css?v=2">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/lua/lua.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
@@ -43,6 +43,11 @@
 
       <div class="column-head pe-library-head">
         <h2 id="library-heading">Library</h2>
+        <div id="library-filter" class="pe-filter" role="group" aria-label="Show" hidden>
+          <button type="button" data-filter="all" class="on">all</button>
+          <button type="button" data-filter="strips">strips</button>
+          <button type="button" data-filter="planes" title="Plane patterns: plane(x, y, t, p, n), for planes">planes</button>
+        </div>
       </div>
       <div id="library-list" class="pe-list"></div>
 
@@ -67,6 +72,7 @@
             <button id="sel-clear-btn" class="btn btn-small btn-ghost sel-clear" type="button" title="Deselect (Esc)" aria-label="Deselect">✕</button>
           </div>
           <canvas id="sel-canvas" class="selp-canvas" height="30"></canvas>
+          <canvas id="sel-plane-canvas" class="selp-plane" hidden aria-label="Plane preview"></canvas>
           <div id="sel-sub" class="selp-sub"></div>
           <div id="sel-error" class="pe-error" hidden></div>
           <form id="wiz" class="wiz" hidden>
@@ -78,7 +84,13 @@
           <div class="selp-actions">
             <button id="open-editor-btn" class="btn btn-small" type="button">✎ Open editor</button>
             <button id="ask-ai-btn" class="btn btn-small" type="button" hidden>✨ Ask AI</button>
-            <button id="new-btn" class="btn btn-small" type="button" title="A new pattern, starting from the solid example">+ New</button>
+            <span class="new-wrap">
+              <button id="new-btn" class="btn btn-small" type="button" title="A new pattern: for strips, or for planes" aria-haspopup="menu" aria-expanded="false">+ New</button>
+              <span id="new-menu" class="new-menu" role="menu" hidden>
+                <button type="button" role="menuitem" data-new="strip" title="pixel(n, t, p): plays along a strip">Strip pattern</button>
+                <button type="button" role="menuitem" data-new="plane" title="plane(x, y, t, p, n): plays on a plane's 2D LED map">Plane pattern</button>
+              </span>
+            </span>
             <button id="save-lib-btn" class="btn btn-small" type="button">Save to library</button>
           </div>
         </div>
@@ -148,6 +160,18 @@
         </div>
         <canvas id="preview-canvas" height="44"></canvas>
         <div class="row small muted"><span id="preview-time">t = 0.0 s</span><span class="spacer"></span><span id="preview-perf"></span></div>
+        <div id="plane-preview" class="pe-plane-preview" hidden>
+          <div class="row small muted">
+            <strong class="pe-plane-label">Plane</strong>
+            <select id="preview-plane" aria-label="Plane to preview on"></select>
+            <label class="check" title="Also draw plane() over a plain square, shadertoy style"><input type="checkbox" id="square-on" checked> Square</label>
+            <span class="spacer"></span><span id="plane-perf"></span>
+          </div>
+          <div class="pe-plane-panes">
+            <canvas id="plane-dots" aria-label="The plane's LEDs, coloured by plane()"></canvas>
+            <canvas id="plane-square" width="64" height="64" aria-label="plane() over a square"></canvas>
+          </div>
+        </div>
       </div>
 
       <div class="ed-body">
@@ -181,6 +205,6 @@
     </div>
   </div>
 
-  <script type="module" src="/js/patterns.js"></script>
+  <script type="module" src="/js/patterns.js?v=2"></script>
 </body>
 </html>

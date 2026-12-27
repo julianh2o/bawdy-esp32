@@ -411,3 +411,31 @@ body.modal-open { overflow: hidden; }
   .pe-code .CodeMirror { height: 320px; }
   #name-input { width: 100%; flex: 1 1 100%; }
 }
+
+/* ---------- plane patterns ---------- */
+.pe-filter { display: inline-flex; margin-left: auto; border: 1px solid var(--border-strong); border-radius: 6px; overflow: hidden; }
+.pe-filter button { font: inherit; font-size: 11px; padding: 1px 7px; background: none; border: 0; border-right: 1px solid var(--border-strong); color: var(--muted); cursor: pointer; }
+.pe-filter button:last-child { border-right: 0; }
+.pe-filter button.on { background: var(--accent-soft); color: var(--accent); }
+.plane-icon { flex: none; width: 13px; height: 13px; color: var(--accent); margin-right: 5px; vertical-align: -2px; }
+.new-wrap { position: relative; display: inline-flex; }
+.new-menu { position: absolute; z-index: 20; top: calc(100% + 4px); left: 0; display: flex; flex-direction: column; min-width: 150px;
+            background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; padding: 4px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); }
+.new-menu[hidden] { display: none; }
+.new-menu button { font: inherit; font-size: 13px; text-align: left; padding: 6px 10px; border: 0; border-radius: 5px; background: none; color: var(--text); cursor: pointer; }
+.new-menu button:hover, .new-menu button:focus-visible { background: var(--accent-soft); }
+.selp-plane { display: block; width: 100%; height: 90px; border-radius: 6px; background: #07080a; }
+.selp.empty .selp-plane { display: none; }
+.pe-plane-preview { display: flex; flex-direction: column; gap: 6px; }
+.pe-plane-panes { display: flex; gap: 8px; align-items: stretch; }
+#plane-dots { flex: 1; min-width: 0; height: 150px; border-radius: 6px; background: #07080a; display: block; }
+#plane-square { flex: none; width: 150px; height: 150px; border-radius: 6px; background: #07080a; image-rendering: pixelated; }
+.pe-plane-preview.no-square #plane-square { display: none; }
+@media (max-width: 700px) { .pe-plane-panes { flex-direction: column; } #plane-square { width: 100%; height: auto; aspect-ratio: 1; } }
+.grp-head.planes-head { cursor: pointer; user-select: none; }
+.grp-head .disclose { font-size: 11px; color: var(--muted); width: 12px; display: inline-block; }
+canvas.mini.plane-mini { height: 22px; }
+.pe-chan .live-bar.plane-mini { height: 22px; }
+.tag.cover { font-size: 10px; padding: 0 5px; margin-left: 6px; font-family: var(--font); background: var(--warn-soft); color: var(--warn); border-color: transparent; white-space: normal; }
+.banner.warn { background: var(--warn-soft); border-color: transparent; }

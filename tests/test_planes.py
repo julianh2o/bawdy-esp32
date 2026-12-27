@@ -7,10 +7,12 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from lightd import ApiServer, Lightd
 from lightd.lua import Pattern, PatternError
-from lightd.planes import PlaneError, PlaneStore, channel_coords, expand_item, resolve, sniff_image, validate_item
+from lightd.planes import (PlaneError, PlaneStore, channel_coords, expand_item, flatten, resolve, sniff_image,
+                           validate_item)
 from lightd.runs import OverlayConflict, RunManager, TEST_IDLE_SECONDS
 from lightd.targets import Target
 from test_lightd import RED, RunsTest
@@ -47,6 +49,44 @@ class TestGeometry(unittest.TestCase):
     def test_reverse_and_start(self):
         leds, _ = expand_item(run_item(start=10, reverse=True))
         self.assertEqual(leds, [(12, 0.0, 0.0), (11, 5.0, 0.0), (10, 10.0, 0.0)])
+
+    def test_bezier_vectors_shared_with_the_editor(self):
+        # plane-geom.test.mjs checks the same file, so planes.py and plane-geom.js flatten curves the same way.
+        doc = json.loads((Path(__file__).parent / "fixtures" / "plane_bezier_vectors.json").read_text())
+        self.assertGreaterEqual(len(doc["cases"]), 3)
+        for case in doc["cases"]:
+            item = validate_item(case["item"])
+            leds, overflow = expand_item(item)
+            self.assertEqual(overflow, case["expected"]["overflow"], case["name"])
+            self.assertEqual(len(flatten(item["points"], item.get("handles"))), case["expected"]["path_points"], case["name"])
+            for (i, x, y), (ei, ex, ey) in zip(leds, case["expected"]["leds"], strict=True):
+                self.assertEqual(i, ei, case["name"])
+                self.assertAlmostEqual(x, ex, delta=2e-3, msg=case["name"])
+                self.assertAlmostEqual(y, ey, delta=2e-3, msg=case["name"])
+
+    def test_bezier_stays_close_to_the_curve(self):
+        # A quarter circle (handles 0.5523 r): every flattened point within the tolerance of radius 100.
+        k = 55.23
+        item = run_item(points=[[100, 0], [0, 100]], handles=[{"out": [0, k]}, {"in": [k, 0]}], count=50)
+        path = flatten(item["points"], item["handles"])
+        self.assertGreater(len(path), 5)
+        for x, y in path:
+            self.assertLess(abs(math.hypot(x, y) - 100), 0.5)
+        leds, _ = expand_item(item)
+        self.assertEqual((leds[0][1], leds[0][2]), (100, 0))
+        self.assertEqual((round(leds[-1][1], 3), round(leds[-1][2], 3)), (0, 100))
+        # LEDs spread evenly along the arc: neighbours about (pi * 100 / 2) / 49 apart
+        gaps = [math.dist(a[1:], b[1:]) for a, b in zip(leds, leds[1:])]
+        self.assertLess(max(gaps) - min(gaps), 0.2)
+
+    def test_handles_validation(self):
+        item = run_item(points=[[0, 0], [10, 0], [20, 0]], handles=[None, {"in": [-2, 1], "out": None}, None])
+        self.assertEqual(item["handles"], [None, {"in": [-2.0, 1.0], "out": None}, None])
+        self.assertNotIn("handles", run_item(handles=[None, {"in": [0, 0], "out": None}]))  # nothing left: dropped
+        self.assertNotIn("handles", run_item())
+        for bad in ([None], "x", [None, 5], [None, {"in": [1]}], [None, {"out": [math.nan, 0]}]):
+            with self.assertRaises(PlaneError, msg=str(bad)):
+                run_item(handles=bad)
 
     def test_validation(self):
         for bad in (
@@ -295,7 +335,7 @@ class TestOverlays(RunsTest):
         self.assertIn("boom", test.error["message"])
 
 
-class TestPlanesApi(RunsTest):
+class PlanesApiTest(RunsTest):
     def setUp(self):
         super().setUp()
         self.app = Lightd(self.registry.store, self.registry, self.lib, self.runs, self.loop,
@@ -329,6 +369,9 @@ class TestPlanesApi(RunsTest):
         self.assertEqual(status, 200, plane)
         return plane
 
+
+
+class TestPlanesApi(PlanesApiTest):
     def test_crud_map_and_conflict(self):
         plane = self.make()
         self.assertEqual(len(plane["added"]), 2)
@@ -414,6 +457,192 @@ class TestPlanesApi(RunsTest):
         self.call("POST", "/api/planes/door/test", {"source": XY})
         self.call("DELETE", "/api/planes/door")
         self.assertEqual(self.runs.overlays(), [])
+
+
+PLANE_ONLY = "params = { level = 1 }\nfunction plane(x, y, t, p, n) return 0, 0, p.level end"  # blue on mapped LEDs
+
+
+class TestPlaneRuns(RunsTest):
+    """Plane runs: per-LED compositing over strip runs, persistence, stop, superseded."""
+
+    coords = TestOverlays.coords
+
+    def test_plane_takes_only_its_mapped_leds(self):
+        self.runs.start(["a/1"], source=RED)
+        self.runs.start_plane_run("door", self.coords(), 100, 50, source=PLANE_ONLY)
+        self.loop.step()
+        frame = payloads(self.tx.sent)
+        self.assertEqual(frame[:3], bytes([0, 0, 255]))  # LED 0: the plane
+        self.assertEqual(frame[3:6], bytes([255, 0, 0]))  # LED 1: still the strip run
+        self.assertEqual(frame[15:18], bytes([0, 0, 255]))  # LED 5: the plane
+        self.assertEqual(self.runs.superseded(), {"a/1": 2})
+        # a channel with no strip run: unmapped LEDs are dark
+        self.runs.start_plane_run("door", self.coords("a/3"), 100, 50, source=PLANE_ONLY)
+        self.tx.clear()
+        self.loop.step()
+        frame = payloads(self.tx.sent)
+        self.assertEqual(frame[540 * 3:540 * 3 + 6], bytes([0, 0, 255, 0, 0, 0]))
+        self.assertEqual(frame[:6], bytes([255, 0, 0, 255, 0, 0]))  # replaced on a/1: the strip run has it all back
+        self.assertEqual(self.runs.superseded(), {})
+
+    def test_reversed_channel_brightness_and_overlays_on_top(self):
+        self.runs.start(["a/2"], source=RED)
+        self.runs.set_brightness(["a/2"], 0.5)
+        pr = self.runs.start_plane_run("p", self.coords("a/2", ((0, 0.5, 0.5),)), 1, 1, source=PLANE_ONLY, brightness=0.2)
+        self.loop.step()
+        ch2 = payloads(self.tx.sent)[270 * 3:540 * 3]
+        self.assertEqual(ch2[-3:], bytes([0, 0, 51]))  # n 0 at the physical end, plane brightness 0.2
+        self.assertEqual(ch2[:3], bytes([128, 0, 0]))  # the strip run at the channel's 0.5
+        self.runs.start_plane_test("p", self.coords("a/2", ((0, 1.0, 0.0),)), 1, 1, source=XY)
+        self.tx.clear()
+        self.loop.step()
+        self.assertEqual(payloads(self.tx.sent)[540 * 3 - 3:540 * 3], bytes([128, 0, 0]))  # the test shows over it
+        self.runs.stop_plane_test("p")
+        self.assertIs(self.runs.plane_run("p"), pr)  # tests don't touch plane runs
+
+    def test_needs_plane_function(self):
+        with self.assertRaisesRegex(ValueError, "no plane"):
+            self.runs.start_plane_run("p", self.coords(), 1, 1, source=RED)
+
+    def test_strip_runs_dont_stop_it_but_stop_and_blackout_do(self):
+        coords = {**self.coords("a/1"), **self.coords("a/3")}
+        pr = self.runs.start_plane_run("p", coords, 1, 1, source=PLANE_ONLY)
+        self.runs.start(["a/1"], source=RED)
+        self.assertEqual([str(t) for t in pr.targets], ["a/1", "a/3"])
+        self.assertEqual(self.runs.stop_targets(["a/3"]), ["a/3"])
+        self.assertEqual([str(t) for t in pr.targets], ["a/1"])
+        self.runs.update_plane_coords("p", coords, 1, 1)  # the plane changed: a/3 stays out
+        self.assertEqual([str(t) for t in pr.targets], ["a/1"])
+        self.runs.stop_all()
+        self.assertEqual(self.runs.plane_runs(), [])
+
+    def test_persisted_and_restored_without_positions_until_synced(self):
+        pr = self.runs.start_plane_run("door", self.coords(), 100, 50, source=PLANE_ONLY, params={"level": 0.5},
+                                       brightness=0.8)
+        self.runs.update(pr.id, {"level": 0.25})
+        state = json.loads((self.dir / "state.json").read_text())
+        self.assertEqual(state["plane_runs"][0]["plane"], "door")
+        restored = RunManager(self.lib, self.dir / "state.json")
+        self.assertEqual(restored.restore(), [])
+        (r,) = restored.plane_runs()
+        self.assertEqual((r.plane, r.values, r.brightness, r.targets), ("door", {"level": 0.25}, 0.8, []))
+        restored.update_plane_coords("door", self.coords(), 100, 50)
+        self.assertEqual([str(t) for t in r.targets], ["a/1"])
+
+
+class TestPlaneRunsApi(PlanesApiTest):
+    def test_plane_run_lifecycle(self):
+        self.make()
+        strip = self.runs.start(["a/1"], source=RED)
+        status, res = self.call("POST", "/api/runs", {"plane": "door", "source": PLANE_ONLY, "brightness": 0.5})
+        self.assertEqual((status, res["kind"], res["targets"], res["brightness"]), (200, "plane-run", ["a/1", "a/3"], 0.5))
+        self.assertEqual(res["superseded"], {"a/1": 2})
+        rid = res["id"]
+        status, res = self.call("GET", "/api/runs")
+        self.assertEqual(([r["id"] for r in res["runs"]], [r["id"] for r in res["plane_runs"]]), ([strip.id], [rid]))
+        self.assertEqual(res["superseded"], {"a/1": 2})
+        self.assertEqual(self.call("GET", "/api/status")[1]["plane_runs"], 1)
+        self.assertEqual(self.call("PATCH", f"/api/runs/{rid}", {"params": {"level": 0.3}})[1]["params"], {"level": 0.3})
+        self.assertEqual(self.call("GET", "/api/planes/door")[1]["run"]["id"], rid)
+        self.assertEqual(self.call("GET", "/api/planes")[1]["planes"][0]["playing"], "editor code")
+        # editing the plane moves the run's LEDs along
+        plane = self.call("GET", "/api/planes/door")[1]
+        self.call("PUT", "/api/planes/door/items", {"items": plane["items"][:1]})
+        self.assertEqual(self.call("GET", f"/api/runs/{rid}")[1]["targets"], ["a/1"])
+        # errors
+        self.assertEqual(self.call("POST", "/api/runs", {"plane": "door", "source": RED})[0], 400)  # no plane()
+        self.assertEqual(self.call("POST", "/api/runs", {"plane": "nope", "source": PLANE_ONLY})[0], 404)
+        self.assertEqual(self.call("POST", "/api/runs", {"plane": "door", "targets": ["a/1"], "source": PLANE_ONLY})[0], 400)
+        self.assertEqual(self.call("DELETE", f"/api/runs/{rid}")[0], 200)
+        self.assertEqual(self.runs.plane_runs(), [])
+        # deleting the plane stops its run; blackout does too
+        self.call("POST", "/api/runs", {"plane": "door", "source": PLANE_ONLY})
+        self.call("DELETE", "/api/planes/door")
+        self.assertEqual(self.runs.plane_runs(), [])
+
+    def test_restored_plane_run_gets_positions_on_the_first_frame(self):
+        self.make()
+        self.call("POST", "/api/runs", {"plane": "door", "source": PLANE_ONLY})
+        runs = RunManager(self.lib, self.dir / "state.json")
+        runs.restore()
+        from lightd.loop import RenderLoop
+        loop = RenderLoop(self.registry, runs)
+        Lightd(self.registry.store, self.registry, self.lib, runs, loop, planes=self.app.planes)
+        self.assertEqual(runs.plane_runs()[0].targets, [])
+        self.tx.clear()
+        loop.step()
+        self.assertEqual([str(t) for t in runs.plane_runs()[0].targets], ["a/1", "a/3"])
+        self.assertEqual(payloads(self.tx.sent)[:3], bytes([0, 0, 255]))
+
+    def test_library_kind_and_shader_import(self):
+        self.lib.save("strip-only", RED)
+        self.lib.save("plane-only", PLANE_ONLY)
+        self.lib.save("both-ways", PLANE_ONLY + "\nfunction pixel(n, t, p) return 1, 1, 1 end")
+        kinds = {p["name"]: p["kind"] for p in self.call("GET", "/api/patterns")[1]["patterns"]}
+        self.assertEqual((kinds["strip-only"], kinds["plane-only"], kinds["both-ways"], kinds["solid"]),
+                         ("strip", "plane", "both", "strip"))
+        self.assertEqual(self.call("GET", "/api/patterns/plane-only")[1]["kind"], "plane")
+        # one-time move of plane shaders into the library, under a free name from the first comment line
+        shader = "-- Diagonal rainbow bands\nfunction plane(x, y, t, p, n) return x, y, 0 end"
+        self.call("POST", "/api/planes", {"name": "Door", "shader": {"source": shader, "params": {}}})
+        self.call("POST", "/api/planes", {"name": "Wall", "shader": {"source": RED, "params": {}}})  # no plane(): skipped
+        self.lib.save("diagonal-rainbow", RED)  # taken: suffix
+        self.assertEqual(self.app.import_plane_shaders(), ["diagonal-rainbow-2"])
+        self.assertEqual(self.lib.source("diagonal-rainbow-2"), shader)
+        self.assertEqual(self.app.import_plane_shaders(), [])  # idempotent
+        self.assertEqual(self.app.planes.get("door")["shader"]["source"], shader)  # the scratch copy stays
+
+
+class TestPlaneScenes(PlanesApiTest):
+    def setUp(self):
+        super().setUp()
+        self.make()
+        self.lib.save("blue-plane", PLANE_ONLY)
+
+    def test_plane_entries_validate_warn_and_activate(self):
+        entries = [{"plane": "door", "pattern": "blue-plane", "params": {"level": 0.5}, "brightness": 0.5},
+                   {"targets": ["a/1"], "pattern": "solid"}]
+        status, res = self.call("PUT", "/api/scenes/wall", {"entries": entries})
+        self.assertEqual(status, 200, res)
+        self.assertEqual(res["entries"][0], {"plane": "door", "pattern": "blue-plane", "params": {"level": 0.5},
+                                             "brightness": 0.5})
+        self.assertEqual(len(res["warnings"]), 1)
+        self.assertIn("a/1", res["warnings"][0])
+        for bad, msg in (
+            ([{"plane": "nope", "pattern": "blue-plane"}], "no plane"),
+            ([{"plane": "door", "pattern": "solid"}], "no plane\\(\\) function"),
+            ([{"plane": "door", "pattern": "blue-plane"}, {"plane": "door", "pattern": "blue-plane"}], "entries 1 and 2"),
+            ([{"plane": "door", "targets": ["a/1"], "pattern": "blue-plane"}], "not both"),
+        ):
+            status, res = self.call("PUT", "/api/scenes/bad", {"entries": bad})
+            self.assertEqual(status, 400)
+            self.assertRegex(res["message"], msg)
+        status, res = self.call("POST", "/api/scenes/wall/activate")
+        self.assertEqual((status, res["errors"]), (200, []))
+        (pr,) = self.runs.plane_runs()
+        self.assertEqual((pr.plane, pr.scene, pr.values, pr.brightness), ("door", "wall", {"level": 0.5}, 0.5))
+        scene = self.call("GET", "/api/scenes/wall")[1]
+        self.assertTrue(scene["active"])
+        self.runs.stop_plane_run("door")
+        self.assertFalse(self.call("GET", "/api/scenes/wall")[1]["active"])
+
+    def test_activate_stops_plane_runs_on_its_channels(self):
+        self.call("PUT", "/api/scenes/strips", {"entries": [{"targets": ["a/3"], "pattern": "solid"}]})
+        self.call("PUT", "/api/scenes/elsewhere", {"entries": [{"targets": ["a/2"], "pattern": "solid"}]})
+        self.call("POST", "/api/runs", {"plane": "door", "pattern": "blue-plane"})
+        self.call("POST", "/api/scenes/elsewhere/activate")
+        self.assertEqual(len(self.runs.plane_runs()), 1)  # a/2 isn't one of door's channels: left alone
+        self.call("POST", "/api/scenes/strips/activate")
+        self.assertEqual(self.runs.plane_runs(), [])  # a/3 is: the scene looks as saved
+
+    def test_deleted_plane_is_skipped_on_activate(self):
+        self.call("PUT", "/api/scenes/wall", {"entries": [{"plane": "door", "pattern": "blue-plane"},
+                                                          {"targets": ["a/2"], "pattern": "solid"}]})
+        self.call("DELETE", "/api/planes/door")
+        status, res = self.call("POST", "/api/scenes/wall/activate")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertIn("door", res["errors"][0])
 
 
 if __name__ == "__main__":

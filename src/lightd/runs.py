@@ -207,6 +207,104 @@ class Highlight(Overlay):
                 "remaining": round(max(0.0, self.until - time.monotonic()), 2)}
 
 
+class PlaneRun:
+    """A plane pattern playing for real on a plane's mapped LEDs (persisted, like runs).
+
+    Unlike a plane test it isn't an overlay: per channel it takes only the LEDs the plane maps; the channel's strip
+    run (if any) keeps the rest. Tests and highlights still show over it. ``excluded``: channels taken out of it with
+    /stop; they stay out when the plane changes.
+    """
+
+    def __init__(
+        self, plane: str, coords: dict[Target, tuple[list[Any], list[Any]]], pattern: Pattern, name: str | None,
+        params: dict[str, Any] | None, width: float, height: float, brightness: float = 1.0, scene: str | None = None,
+        excluded: set[Target] | None = None,
+    ) -> None:
+        self.id = uuid.uuid4().hex[:8]
+        self.plane = plane
+        self.pattern = pattern
+        self.name = name
+        self.scene = scene
+        self.brightness = brightness
+        self.values: dict[str, Any] = dict(params or {})
+        pattern.set_params(self.values)
+        self.pending: dict[str, Any] | None = None
+        self.width, self.height = width, height
+        self.excluded: set[Target] = set(excluded or ())
+        self.targets: list[Target] = []
+        self.all_coords: dict[Target, tuple[list[Any], list[Any]]] = {}
+        self.masks: dict[Target, list[bool]] = {}
+        self.pending_coords: dict[Target, tuple[list[Any], list[Any]]] | None = None
+        self.set_coords(coords)
+        self.started = time.monotonic()
+        self.created = time.time()
+        self.last_frames: dict[Target, bytes] = {}
+        self.error: dict[str, Any] | None = None
+        self.error_count = 0
+        self._logged_error: str | None = None
+
+    @property
+    def source(self) -> str:
+        return self.pattern.source
+
+    def set_coords(self, coords: dict[Target, tuple[list[Any], list[Any]]]) -> None:
+        """New LED positions (the plane was edited, or channels became known); applied on the render thread."""
+        self.all_coords = dict(coords)  # before taking out the excluded channels
+        coords = {t: c for t, c in coords.items() if t not in self.excluded}
+        self.targets = sorted(coords, key=str)
+        self.masks = {t: [x is not None for x in xs] for t, (xs, _) in coords.items()}
+        self.pending_coords = coords
+
+    def mapped(self, target: Target) -> int:
+        return sum(self.masks.get(target, ()))
+
+    def apply_pending(self) -> None:
+        pending, self.pending = self.pending, None
+        if pending is not None:
+            self.pattern.set_params(pending)
+        coords, self.pending_coords = self.pending_coords, None
+        if coords is not None:
+            self.pattern.clear_plane_coords()
+            for target, (xs, ys) in coords.items():
+                self.pattern.set_plane_coords(target, xs, ys)
+
+    def render(self, target: Target, count: int, now: float, reversed: bool, rgbw: bool, strip: int, strips: int) -> bytes:
+        return self.pattern.render_plane(target, count, now, reversed, rgbw, strip=strip, strips=strips,
+                                         width=self.width, height=self.height)
+
+    def record_error(self, e: PatternError) -> None:
+        self.error = {**e.to_dict(), "at": time.time()}
+        self.error_count += 1
+        if str(e) != self._logged_error:
+            self._logged_error = str(e)
+            log.warning("Plane run %s (%s on %s): pattern error: %s", self.id, self.name or "editor code", self.plane, e)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "kind": "plane-run", "plane": self.plane, "pattern": self.name, "scene": self.scene,
+                "targets": [str(t) for t in self.targets], "leds": {str(t): self.mapped(t) for t in self.targets},
+                "params": self.values, "schema": self.pattern.schema, "brightness": self.brightness,
+                "elapsed": round(time.monotonic() - self.started, 3), "error": self.error,
+                "error_count": self.error_count}
+
+    def to_state(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"plane": self.plane, "pattern": self.name, "source": self.source, "params": self.values,
+                               "scene": self.scene, "brightness": self.brightness}
+        if self.excluded:
+            out["excluded"] = sorted(str(t) for t in self.excluded)
+        return out
+
+
+def composite(base: bytes | None, top: bytes, mask: list[bool], count: int, size: int, reversed: bool) -> bytes:
+    """``top``'s pixels where ``mask`` (by LED index) is set, ``base``'s (or dark) elsewhere. Bytes are in physical
+    order, so a reversed channel's index n sits at pixel count - 1 - n."""
+    out = bytearray(base if base is not None and len(base) == count * size else bytes(count * size))
+    for n in range(min(count, len(mask))):
+        if mask[n]:
+            i = (count - 1 - n if reversed else n) * size
+            out[i:i + size] = top[i:i + size]
+    return bytes(out)
+
+
 def parse_brightness(value: Any) -> float:
     """A brightness level: a number from 0 (dark) to 1 (full)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
@@ -230,6 +328,7 @@ class RunManager:
         self.api_values = ValueStore()  # what type = "api" params read; in memory only
         self.output = True
         self._overlays: dict[str, Overlay] = {}  # in memory only: never saved or restored
+        self._plane_runs: dict[str, PlaneRun] = {}  # plane id -> its plane run (saved and restored like runs)
         self._lock = threading.Lock()
 
     def start(
@@ -264,9 +363,17 @@ class RunManager:
             self.save()
         return run
 
-    def update(self, run_id: str, params: dict[str, Any]) -> Run:
+    def update(self, run_id: str, params: dict[str, Any], brightness: Any = None) -> Run | PlaneRun:
         if not isinstance(params, dict):
             raise ValueError("'params' must be an object")
+        plane_run = self.plane_run_by_id(run_id)
+        if plane_run is not None:
+            if brightness is not None:
+                plane_run.brightness = parse_brightness(brightness)
+            plane_run.values = {**plane_run.values, **params}
+            plane_run.pending = dict(plane_run.values)
+            self.save()
+            return plane_run
         run = self.get(run_id)
         run.values = {**run.values, **params}
         run.pending = dict(run.values)
@@ -283,14 +390,20 @@ class RunManager:
     def stop(self, run_id: str) -> None:
         with self._lock:
             if self._runs.pop(run_id, None) is None:
-                raise KeyError(run_id)
+                for pid, pr in list(self._plane_runs.items()):
+                    if pr.id == run_id:
+                        del self._plane_runs[pid]
+                        break
+                else:
+                    raise KeyError(run_id)
         log.info("Run %s stopped", run_id)
         self.save()
 
     def stop_targets(self, targets: Any) -> list[str]:
         """Take channels out of whatever runs play on them (a run left with no channels ends); they go black.
 
-        Returns the targets that were playing. Other channels of the same runs keep going.
+        Plane runs lose those channels too (and keep them out when the plane changes). Returns the targets that were
+        playing. Other channels of the same runs keep going.
         """
         parsed = parse_targets(targets)
         stopped: list[str] = []
@@ -302,6 +415,15 @@ class RunManager:
                     del self._runs[run.id]
                 elif len(keep) != len(run.targets):
                     run.targets = keep
+            for pid, pr in list(self._plane_runs.items()):
+                hit = [t for t in pr.targets if t in parsed]
+                if not hit:
+                    continue
+                stopped += [str(t) for t in hit if str(t) not in stopped]
+                pr.excluded |= set(hit)
+                pr.set_coords(pr.all_coords)
+                if not pr.targets:
+                    del self._plane_runs[pid]
             self._release_overlays(parsed)
         if stopped:
             log.info("Stopped %s", ", ".join(stopped))
@@ -312,6 +434,7 @@ class RunManager:
         with self._lock:
             self._runs.clear()
             self._overlays.clear()
+            self._plane_runs.clear()
         self.save()
 
     def runs(self) -> list[Run]:
@@ -321,6 +444,83 @@ class RunManager:
     def assignments(self) -> dict[Target, Run]:
         with self._lock:
             return {t: run for run in self._runs.values() for t in run.targets}
+
+    # ---------- plane runs ----------
+
+    def start_plane_run(
+        self, plane: str, coords: dict[Target, tuple[list[Any], list[Any]]], width: float, height: float,
+        pattern: str | None = None, source: str | None = None, params: dict[str, Any] | None = None,
+        brightness: Any = None, scene: str | None = None, save: bool = True,
+    ) -> PlaneRun:
+        """Play a plane pattern on ``plane`` (replacing what that plane played). Strip runs on its channels keep
+        playing on the LEDs the plane doesn't map. Raises LibraryError/PatternError/ValueError."""
+        if source is None:
+            if not pattern:
+                raise ValueError("Expected 'pattern' (a library name) or 'source' (Lua code)")
+            source = self.library.source(pattern)
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("'params' must be an object")
+        level = 1.0 if brightness is None else parse_brightness(brightness)
+        compiled = Pattern(source, budget=self.budget)
+        if not compiled.has_plane:
+            raise ValueError(f"{pattern or 'This code'} has no plane(x, y, t, p, n) function, so it can't play on a plane")
+        pr = PlaneRun(plane, coords, compiled, pattern if pattern else None, params, width, height, level, scene)
+        with self._lock:
+            self._plane_runs[plane] = pr
+        if save:
+            log.info("Plane run %s: %s on plane %s (%s)%s", pr.id, pr.name or "editor code", plane,
+                     ", ".join(map(str, pr.targets)) or "no channels known yet", f" (scene {scene})" if scene else "")
+            self.save()
+        return pr
+
+    def plane_run(self, plane: str) -> PlaneRun | None:
+        with self._lock:
+            return self._plane_runs.get(plane)
+
+    def plane_run_by_id(self, run_id: str) -> PlaneRun | None:
+        with self._lock:
+            return next((pr for pr in self._plane_runs.values() if pr.id == run_id), None)
+
+    def plane_runs(self) -> list[PlaneRun]:
+        with self._lock:
+            return sorted(self._plane_runs.values(), key=lambda r: r.created)
+
+    def update_plane_coords(self, plane: str, coords: dict[Target, tuple[list[Any], list[Any]]], width: float,
+                            height: float) -> PlaneRun | None:
+        """The plane changed (or its channels became known): move its plane run's LEDs along."""
+        pr = self.plane_run(plane)
+        if pr is None:
+            return None
+        pr.set_coords(coords)
+        pr.width, pr.height = width, height
+        return pr
+
+    def stop_plane_run(self, plane: str) -> PlaneRun | None:
+        with self._lock:
+            pr = self._plane_runs.pop(plane, None)
+        if pr is not None:
+            log.info("Plane run %s on %s stopped", pr.id, plane)
+            self.save()
+        return pr
+
+    def plane_assignments(self) -> dict[Target, list[PlaneRun]]:
+        """Plane runs per channel, oldest first (a newer plane run wins on an LED two planes both map)."""
+        out: dict[Target, list[PlaneRun]] = {}
+        for pr in self.plane_runs():
+            for t in pr.targets:
+                out.setdefault(t, []).append(pr)
+        return out
+
+    def superseded(self) -> dict[str, int]:
+        """Channels where a strip run plays but a plane run takes some LEDs: how many it takes."""
+        strip = self.assignments()
+        out: dict[str, int] = {}
+        for t, prs in self.plane_assignments().items():
+            if t in strip:
+                masks = [pr.masks.get(t, []) for pr in prs]
+                out[str(t)] = sum(1 for n in range(max(map(len, masks), default=0))
+                                  if any(n < len(m) and m[n] for m in masks))
+        return out
 
     # ---------- overlays (plane tests, highlights) ----------
 
@@ -492,6 +692,7 @@ class RunManager:
             return
         try:
             write_json_atomic(self.state_path, {"runs": [r.to_state() for r in self.runs()],
+                                                "plane_runs": [r.to_state() for r in self.plane_runs()],
                                                 "brightness": self.brightness_levels(), "output": self.output})
         except OSError as e:
             log.warning("Could not save run state to %s: %s", self.state_path, e)
@@ -517,4 +718,18 @@ class RunManager:
                            params=item.get("params"), scene=item.get("scene"), save=False)
             except (ValueError, PatternError) as e:
                 errors.append(f"{item.get('pattern') or 'ad-hoc pattern'} on {item.get('targets')}: {e}")
+        # Plane runs come back without LED positions: lightd fills them in once it knows the plane's channels
+        # (Lightd.sync_plane_runs, on the first frames).
+        for item in doc.get("plane_runs") or []:
+            try:
+                plane = item.get("plane")
+                if not isinstance(plane, str) or not plane:
+                    raise ValueError("no plane")
+                excluded = {Target.parse(t) for t in item.get("excluded") or []}
+                pr = self.start_plane_run(plane, {}, 100.0, 100.0, pattern=item.get("pattern"), source=item.get("source"),
+                                          params=item.get("params"), brightness=item.get("brightness"),
+                                          scene=item.get("scene"), save=False)
+                pr.excluded = excluded
+            except (ValueError, PatternError) as e:
+                errors.append(f"{item.get('pattern') or 'editor code'} on plane {item.get('plane')}: {e}")
         return errors
