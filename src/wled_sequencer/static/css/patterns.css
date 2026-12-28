@@ -139,8 +139,10 @@
 .bh-space { grid-column: 1 / -1; grid-row: 1; height: 40px; }
 .head-rail { grid-row: 1; align-self: stretch; pointer-events: none; position: relative; z-index: 3; }
 .head-rail .board-head { position: sticky; top: var(--stick-top, 0px); pointer-events: auto; background: var(--surface);
-  margin: 0 -4px; padding: 6px 4px 4px; border-radius: 0 0 6px 6px; }
+  margin: 0 -10px; padding: 6px 10px 4px; border-radius: 0 0 10px 10px; }
 .send-rail { padding-top: 4px; }
+/* Pinned Send: a backing strip so rows in the gutter don't peek out beside it while the board scrolls. */
+.send-btn::before { content: ""; position: absolute; left: -26px; right: -26px; top: -10px; bottom: -6px; background: var(--bg); z-index: -1; }
 /* The LIVE dot: pulsing green while output reaches the strips, still while it doesn't. */
 .live-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--border-strong); flex: none; }
 .live-dot.on { background: var(--ok); animation: live-pulse 1.8s ease-in-out infinite; }
@@ -592,7 +594,8 @@ iris-bud:not(:defined) { display: none; }
   .pe-acts .pe-stop-slot { display: none; }
   .board { grid-template-columns: minmax(0, 1fr) 0 minmax(0, 1fr); }
   .grp-row > .grp-head { flex-wrap: nowrap; }
-  .grp-row > .grp-head .btn-icon { width: 40px; height: 40px; }
+  .grp-row > .grp-head .btn-icon { width: 36px; height: 40px; }
+  .grp-head .pe-acts { width: auto; margin: 0; }
   .zh-deck .grp-note-text { display: none; }
   .zh-live .grp-note-text { flex: 0 1 auto; }
   .grp-toggle { min-width: 0; flex: 0 1 auto; }
@@ -602,7 +605,8 @@ iris-bud:not(:defined) { display: none; }
   .deck-actions .btn, #stop-all-btn { width: 40px; height: 40px; padding: 0; justify-content: center; }
   .deck-actions .ic + .lbl { margin: 0; }
   .deck-scene:empty { display: none; }
-  .head-rail .board-head { gap: 4px; }
+  .head-rail .board-head { gap: 4px; margin: 0 -7px; padding: 6px 7px 4px; }
+  .send-btn::before { display: none; }
   #drive-all-btn { width: 40px; height: 40px; }
   .send-btn { justify-content: center; }
   .toast { bottom: calc(70px + env(safe-area-inset-bottom)); }

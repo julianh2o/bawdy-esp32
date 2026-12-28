@@ -2409,7 +2409,7 @@ function initChrome() {
   const selp = $("selp");
   const narrow = window.matchMedia("(max-width: 900px)");
   const setOffsets = () => {
-    const top = narrow.matches ? (!$("selbar").hidden ? $("selbar").offsetHeight : 0) : selp.offsetHeight;
+    const top = narrow.matches ? (!$("selbar").hidden ? $("selbar").offsetHeight : 0) : Math.floor(selp.getBoundingClientRect().height);
     document.documentElement.style.setProperty("--stick-top", `${top}px`);
   };
   new ResizeObserver(setOffsets).observe(selp);
