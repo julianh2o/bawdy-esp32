@@ -464,3 +464,12 @@ input[type="number"] { width: 90px; }
 
 .footer { padding: 4px 20px 20px; }
 .tag[title] { cursor: help; }
+
+/* Setup page bar: shared page pills on the left; on phones the lightd pill shrinks to its dot and Logs + the
+   unsaved note step aside so Revert / Save stay on the one row (unsaved changes still enable Save). */
+@media (max-width: 900px) {
+  .config-page #daemon-status { font-size: 0; gap: 0; padding: 6px; }
+  .config-page .topbar-actions { gap: 6px; }
+  .config-page .topbar-actions .back-link, .config-page #dirty-indicator, .config-page .save-long { display: none; }
+  .config-page .pagenav { margin-right: 4px; }
+}
