@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Lights</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="icon" href="/favicon.ico" sizes="any">
@@ -11,13 +11,16 @@
   <meta name="theme-color" content="#202145">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
   <link rel="stylesheet" href="/css/config.css">
-  <link rel="stylesheet" href="/css/patterns.css?v=3">
+  <link rel="stylesheet" href="/css/patterns.css?v=4">
   <link rel="stylesheet" href="/css/nav.css?v=1">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/lua/lua.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
+  <!-- Iris Bud: feedback notes to the Iris board. If iris.julianverse.net isn't reachable the element never upgrades
+       and the :not(:defined) rule in patterns.css keeps it hidden. -->
+  <script src="https://iris.julianverse.net/bud.js" defer></script>
 </head>
-<body>
+<body class="lights-page">
   <header class="topbar with-pills">
     <h1 class="vh">Lights</h1>
     <nav class="pagenav" aria-label="Pages">
@@ -52,6 +55,10 @@
           <button type="button" data-filter="planes" title="Plane patterns: plane(x, y, t, p, n), for planes">planes</button>
         </div>
       </div>
+      <label class="pe-search">
+        <span class="sr-only">Search the library</span>
+        <input type="search" id="library-search" placeholder="Search patterns" autocomplete="off" spellcheck="false">
+      </label>
       <div id="library-list" class="pe-list"></div>
 
       <!-- Narrow screens: the lists collapse into dropdowns. -->
@@ -63,7 +70,7 @@
     </aside>
 
     <section class="pe-main" aria-label="Selected pattern, on deck and lights">
-      <!-- Selected: the working copy -->
+      <!-- Selected: the working copy. Sticky at the top of this column; the board scrolls under it. -->
       <div id="selp" class="card selp" aria-labelledby="selected-heading">
         <div class="selp-main">
           <div class="selp-head">
@@ -80,60 +87,91 @@
           <div id="sel-error" class="pe-error" hidden></div>
           <form id="wiz" class="wiz" hidden>
             <textarea id="wiz-input" rows="2" aria-label="Ask the assistant to change the selected pattern"></textarea>
-            <button id="wiz-send" type="submit" class="btn btn-primary btn-small">✨ Apply</button>
+            <button id="wiz-send" type="submit" class="btn btn-primary btn-small">Apply</button>
             <button id="wiz-close" type="button" class="btn btn-small btn-ghost" aria-label="Close">✕</button>
           </form>
           <div id="wiz-status" class="muted small" hidden></div>
           <div class="selp-actions">
-            <button id="open-editor-btn" class="btn btn-small" type="button">✎ Open editor</button>
-            <button id="ask-ai-btn" class="btn btn-small" type="button" hidden>✨ Ask AI</button>
+            <button id="open-editor-btn" class="btn btn-small" type="button" title="Open the code editor"><span class="lbl">Editor</span></button>
+            <button id="ask-ai-btn" class="btn btn-small" type="button" hidden><span class="lbl">Ask AI</span></button>
             <span class="new-wrap">
-              <button id="new-btn" class="btn btn-small" type="button" title="A new pattern: for strips, or for planes" aria-haspopup="menu" aria-expanded="false">+ New</button>
+              <button id="new-btn" class="btn btn-small" type="button" title="A new pattern: for strips, or for planes" aria-haspopup="menu" aria-expanded="false"><span class="lbl">New</span></button>
               <span id="new-menu" class="new-menu" role="menu" hidden>
                 <button type="button" role="menuitem" data-new="strip" title="pixel(n, t, p): plays along a strip">Strip pattern</button>
                 <button type="button" role="menuitem" data-new="plane" title="plane(x, y, t, p, n): plays on a plane's 2D LED map">Plane pattern</button>
               </span>
             </span>
-            <button id="save-lib-btn" class="btn btn-small" type="button">Save to library</button>
+            <button id="save-lib-btn" class="btn btn-small" type="button"><span class="lbl">Save to library</span></button>
           </div>
         </div>
         <div class="selp-side">
           <div class="column-head selp-params-head">
-            <h2 id="params-heading">Params</h2>
+            <button id="params-toggle" class="params-toggle" type="button" aria-expanded="false" aria-controls="params-form">
+              <span id="params-heading">Params</span>
+            </button>
             <button id="params-reset" class="btn btn-small btn-ghost" type="button" title="Params and brightness back to where this selection came from">Reset</button>
           </div>
-          <div id="params-form" class="pe-params" aria-labelledby="params-heading"></div>
+          <div id="params-chips" class="pe-chips" aria-label="Param values"></div>
+          <div id="params-form" class="pe-params" aria-labelledby="params-heading" hidden></div>
         </div>
       </div>
 
-      <!-- On deck | Send | Lights, one row per strip. The two panel frames are full-height grid backs (row span set by patterns.js). -->
+      <!-- On deck | Send | Lights, one row per strip, grouped by zone. The two panel frames are full-height grid backs,
+           and the two headers and Send sit in full-height rails so they stay pinned while the board scrolls (row spans set
+           by patterns.js). -->
       <div id="board" class="card board">
         <div id="tint-deck" class="board-tint tint-deck" aria-hidden="true"></div>
         <div id="tint-live" class="board-tint tint-live" aria-hidden="true"></div>
-        <div class="board-head bh-deck">
-          <h2 id="deck-heading">On deck</h2>
-          <span id="deck-scene" class="deck-scene muted small"></span>
-          <span class="spacer"></span>
-          <span class="row deck-actions">
-            <button id="scene-save-btn" class="btn btn-small" type="button">Save</button>
-            <button id="scene-saveas-btn" class="btn btn-small" type="button" title="Save the deck as a new scene">Save as…</button>
-            <button id="scene-delete-btn" class="btn btn-small btn-ghost btn-danger" type="button">Delete</button>
-            <button id="deck-clear-btn" class="btn btn-small btn-ghost" type="button" title="Empty every deck line">Clear</button>
-          </span>
+        <div class="bh-space" aria-hidden="true"></div>
+        <div id="bh-deck" class="head-rail bh-deck">
+          <div class="board-head">
+            <h2 id="deck-heading">On deck</h2>
+            <span id="deck-scene" class="deck-scene muted small"></span>
+            <span class="spacer"></span>
+            <span class="row deck-actions">
+              <button id="scene-save-btn" class="btn btn-small" type="button"><span class="lbl">Save</span></button>
+              <button id="scene-saveas-btn" class="btn btn-small" type="button" title="Save the deck as a new scene"><span class="lbl">Save as…</span></button>
+              <span class="act-sep" aria-hidden="true"></span>
+              <button id="deck-clear-btn" class="btn btn-small btn-ghost btn-warnish" type="button" title="Empty every deck line">Clear deck</button>
+              <button id="scene-delete-btn" class="btn btn-small btn-ghost btn-danger" type="button">Delete scene</button>
+            </span>
+          </div>
         </div>
-        <div class="board-head bh-lights">
-          <h2 id="targets-heading">Lights</h2>
-          <span id="live-dot" class="live-dot" title="lightd…"></span>
-          <span class="spacer"></span>
-          <button id="stop-all-btn" class="btn btn-small btn-ghost btn-danger" type="button" title="Stop everything; every channel goes black">Stop all</button>
+        <div id="bh-lights" class="head-rail bh-lights">
+          <div class="board-head">
+            <h2 id="targets-heading">Lights</h2>
+            <span id="live-dot" class="live-dot" title="lightd…"></span>
+            <span class="spacer"></span>
+            <button id="drive-all-btn" class="btn btn-small btn-ghost drive-btn" type="button" aria-pressed="false">Live drive all</button>
+            <span class="act-sep" aria-hidden="true"></span>
+            <button id="stop-all-btn" class="btn btn-small btn-ghost btn-danger" type="button" title="Stop everything; every channel goes black"><span class="lbl">Stop all</span></button>
+          </div>
         </div>
         <div id="send-rail" class="send-rail">
-          <button id="send-btn" class="btn btn-primary send-btn" type="button">Send ▶</button>
+          <button id="send-btn" class="btn btn-primary send-btn" type="button"><span class="lbl">Send</span></button>
         </div>
         <div id="board-rows" class="board-rows"></div>
       </div>
     </section>
   </main>
+
+  <!-- Phones: once the Selected card scrolls away, a one-line bar keeps it in reach. -->
+  <div id="selbar" class="selbar" hidden>
+    <span id="selbar-name" class="selbar-name"></span>
+    <canvas id="selbar-canvas" class="selbar-canvas" height="10"></canvas>
+    <button id="selbar-drive" class="btn btn-small btn-ghost drive-btn" type="button" aria-pressed="false">Live drive all</button>
+    <button id="selbar-open" class="btn btn-small btn-ghost" type="button" title="Back to the Selected card" aria-label="Back to the Selected card">▾</button>
+  </div>
+
+  <!-- Undo for Clear, Stop all and per-strip stop. -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden>
+    <span id="toast-text"></span>
+    <button id="toast-undo" class="btn btn-small" type="button">Undo</button>
+  </div>
+
+  <!-- Iris Bud (corner mode: a note + screenshot to the board backlog, never a live run). The wrapper lifts it above
+       the phone's Send bar. -->
+  <div class="bud-lift"><iris-bud service="lights"></iris-bud></div>
 
   <!-- The editor, as a modal: name bar, preview on top, then code | assistant -->
   <div id="ed-scrim" class="ed-scrim" hidden>
@@ -145,9 +183,9 @@
         <select id="example-select" class="pe-examples" aria-label="Start from an example pattern" hidden></select>
         <span class="spacer"></span>
         <span id="dirty-indicator" class="muted small"></span>
-        <button id="delete-btn" class="btn btn-small btn-ghost btn-danger" type="button" hidden>Delete</button>
+        <button id="delete-btn" class="btn btn-small btn-ghost btn-danger" type="button" hidden><span class="lbl">Delete</span></button>
         <button id="ed-reset-btn" class="btn btn-small btn-ghost" type="button" title="Code back to where this selection came from">Reset</button>
-        <button id="save-btn" class="btn btn-small" type="button">Save to library</button>
+        <button id="save-btn" class="btn btn-small" type="button"><span class="lbl">Save to library</span></button>
         <button id="ed-done" class="btn btn-small btn-primary" type="button">Done</button>
         <button id="ed-close" class="btn btn-small btn-ghost" type="button" aria-label="Close" title="Close (Esc). Your edits stay in the selected pattern">✕</button>
       </div>
@@ -208,6 +246,6 @@
     </div>
   </div>
 
-  <script type="module" src="/js/patterns.js?v=3"></script>
+  <script type="module" src="/js/patterns.js?v=4"></script>
 </body>
 </html>

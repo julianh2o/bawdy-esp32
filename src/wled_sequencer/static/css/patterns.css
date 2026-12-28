@@ -70,12 +70,16 @@
 .selp-side { min-width: 0; }
 .selp-params-head { margin-bottom: 8px; }
 .selp .pe-param-name { max-width: 170px; }
-.selp.empty { grid-template-columns: minmax(0, 1fr); }
+.selp.empty { grid-template-columns: minmax(0, 1fr); padding: 8px 14px; }
 .selp.empty .selp-side,
 .selp.empty .selp-canvas,
 .selp.empty #sel-clear-btn,
-.selp.empty .selp-actions > :not(#new-btn) { display: none; }
-.selp.empty .selp-sub { font-size: 13px; padding: 6px 0 2px; }
+.selp.empty .selp-actions > :not(.new-wrap) { display: none; }
+/* Nothing selected: one line (heading, hint, + New) instead of a tall empty card. */
+.selp.empty .selp-main { flex-direction: row; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.selp.empty .selp-head { min-height: 0; flex: none; }
+.selp.empty .selp-sub { font-size: 13px; padding: 0; flex: 1 1 200px; }
+.selp.empty .selp-actions { margin: 0; }
 .wiz { display: flex; gap: 6px; align-items: flex-end; }
 .wiz textarea {
   flex: 1; min-width: 0; font: inherit; font-size: 13px; padding: 6px 8px; resize: vertical;
@@ -126,10 +130,17 @@
 .tint-deck { grid-column: 1; }
 .tint-live { grid-column: 3; }
 .board-head, .dk, .dk-arrow, .pe-chan, .grp-head, .grp-note, .board-empty { position: relative; z-index: 1; }
-.board-head { display: flex; align-items: center; gap: 8px; grid-row: 1; min-height: 30px; flex-wrap: wrap; }
+.board-head { display: flex; align-items: center; gap: 8px; min-height: 30px; flex-wrap: wrap; }
 .board-head h2 { margin: 0; }
 .bh-deck { grid-column: 1; }
 .bh-lights { grid-column: 3; }
+/* Row 1 holds the space for the two headers; each header sits in a rail spanning every row (like Send), so it stays
+   pinned at the top while the board scrolls under it. */
+.bh-space { grid-column: 1 / -1; grid-row: 1; height: 40px; }
+.head-rail { grid-row: 1; align-self: stretch; pointer-events: none; position: relative; z-index: 3; }
+.head-rail .board-head { position: sticky; top: var(--stick-top, 0px); pointer-events: auto; background: var(--surface);
+  margin: 0 -4px; padding: 6px 4px 4px; border-radius: 0 0 6px 6px; }
+.send-rail { padding-top: 4px; }
 /* The LIVE dot: pulsing green while output reaches the strips, still while it doesn't. */
 .live-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--border-strong); flex: none; }
 .live-dot.on { background: var(--ok); animation: live-pulse 1.8s ease-in-out infinite; }
@@ -148,8 +159,9 @@
 /* The Send rail spans every row of the gutter column (grid-row set by patterns.js); the button sticks in it. */
 .send-rail { grid-column: 2; grid-row: 1; align-self: stretch; display: flex; flex-direction: column; align-items: center;
              pointer-events: none; z-index: 2; }
-.send-btn { position: sticky; top: 12px; pointer-events: auto; white-space: nowrap; padding: 5px 10px; font-size: 13px;
-            box-shadow: 0 0 0 4px var(--surface); }
+.send-btn { position: sticky; top: calc(var(--stick-top, 0px) + 6px); pointer-events: auto; white-space: nowrap; padding: 5px 10px; font-size: 13px;
+            box-shadow: 0 0 0 4px var(--surface); display: inline-flex; align-items: center; gap: 5px; }
+.send-btn .ic { fill: currentColor; width: 13px; height: 13px; }
 
 .board-rows { display: contents; }
 .board-empty { grid-column: 1 / -1; grid-row: var(--r); padding: 12px 0; color: var(--muted); font-size: 13px; text-align: center; }
@@ -394,7 +406,6 @@ body.modal-open { overflow: hidden; }
   .board-head { margin-bottom: 4px; align-self: start; }
   .board-head h2 { font-size: 14px; }
   .grp-head { margin-top: 10px; padding-top: 4px; }
-  .grp-head:not(.planes-head) > .muted { display: none; } /* the board model name would run across both panels */
   .grp-note { padding: 4px 0 4px 4px; }
   .dk-arrow { display: none; }
   .dk { padding: 4px 5px; }
@@ -444,3 +455,157 @@ canvas.mini.plane-mini { height: 22px; }
 .pe-chan .live-bar.plane-mini { height: 22px; }
 .tag.cover { font-size: 10px; padding: 0 5px; margin-left: 6px; font-family: var(--font); background: var(--warn-soft); color: var(--warn); border-color: transparent; white-space: normal; }
 .banner.warn { background: var(--warn-soft); border-color: transparent; }
+
+/* ---------- Lights v4: zones, icons, load here, live drive, app shell ---------- */
+
+:root { --drive: #e0a800; --drive-soft: color-mix(in srgb, #e0a800 16%, transparent); }
+
+/* Icons */
+.ic { flex: none; display: inline-block; vertical-align: -3px; }
+.btn .ic + .lbl, .btn .ic + span { margin-left: 5px; }
+.btn:has(> .ic) { display: inline-flex; align-items: center; }
+.btn-icon { padding: 0; width: 28px; height: 28px; justify-content: center; flex: none; }
+.btn-icon .ic { vertical-align: 0; }
+.btn-icon.is-off { opacity: 0.35; cursor: default; }
+.btn-icon.is-off:hover { background: transparent; }
+.act-sep { width: 1px; height: 18px; background: var(--border-strong); margin: 0 4px; flex: none; }
+.btn-warnish:hover:not(:disabled) { color: var(--warn); }
+#scene-delete-btn, #deck-clear-btn { width: 28px; height: 28px; padding: 0; justify-content: center; }
+#stop-all-btn .ic { fill: currentColor; }
+.lh-btn { color: var(--accent); }
+.clear-btn:hover:not(.is-off) { color: var(--warn); }
+
+/* Live drive: yellow bolt (filled when armed) and a yellow edge on armed rows. */
+.drive-btn { color: var(--muted); }
+.drive-btn:hover:not(.is-off) { color: var(--drive); }
+.drive-btn.on { color: var(--drive); background: var(--drive-soft); }
+.drive-btn.on .ic { fill: var(--drive); }
+.drive-btn.some { color: var(--drive); }
+.pe-chan.armed, .dk.armed { box-shadow: inset 3px 0 0 var(--drive); background: var(--drive-soft); }
+.dk.armed { border-color: var(--drive); }
+.tag.drive-tag { background: var(--drive-soft); color: #8a6a00; border-color: transparent; font-size: 9px; padding: 0 5px; }
+@media (prefers-color-scheme: dark) { .tag.drive-tag { color: var(--drive); } }
+
+/* Zone (and planes) headings: deck side | live side */
+.grp-row > .grp-head { grid-row: var(--r); margin-top: 10px; padding: 2px 0 0; display: flex; align-items: center; gap: 4px; min-width: 0; }
+.zh-deck { grid-column: 1; }
+.zh-live { grid-column: 3; }
+.grp-toggle { display: inline-flex; align-items: center; gap: 4px; font: inherit; font-size: 13px; background: none; border: 0;
+  padding: 2px 4px 2px 0; color: var(--text); cursor: pointer; min-width: 0; }
+.grp-toggle .ic { color: var(--muted); }
+.grp-toggle strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.grp-toggle .plane-icon { margin-right: 0; }
+.grp-note-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tag.area-tag { font-size: 9px; padding: 0 5px; }
+.grp-note { grid-column: 1 / -1; grid-row: var(--r); padding: 8px 2px 0; }
+
+/* Deck slots: strip name first, then what's staged, actions on the right */
+.pe-chan.armed { padding-left: 8px; }
+.board { grid-template-columns: minmax(0, 1fr) 96px minmax(0, 1.15fr); }
+.dk { justify-content: space-between; align-self: stretch; }
+.pe-chan .meta { min-width: 118px; text-align: right; }
+.zh-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zh-live .grp-note-text { margin-left: 4px; }
+.dk.empty { justify-content: space-between; }
+.dk-main { gap: 2px; }
+.dk-strip { display: flex; align-items: center; gap: 5px; font-size: 13px; min-width: 0; line-height: 1.3; }
+.dk-strip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; color: var(--text); }
+.dk.empty .dk-blank { font-size: 11px; color: var(--muted); }
+.dk.empty .dk-hint { font-size: 11px; color: var(--accent); }
+.dk-acts, .pe-acts { display: inline-flex; align-items: center; gap: 1px; flex: none; }
+.dk .dk-x { width: 28px; height: 28px; padding: 0; font-size: 15px; }
+.off-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex: none; display: inline-block; margin-right: 4px; }
+.pe-chan-name { display: inline-flex; align-items: center; gap: 4px; }
+.pe-chan .pe-stop { width: 28px; height: 28px; opacity: 0.7; }
+.pe-chan .pe-stop .ic { fill: currentColor; width: 12px; height: 12px; }
+.pe-chan .pe-stop-slot { width: 28px; }
+
+/* Row menu (⋮): Identify */
+.row-menu-wrap { position: relative; display: inline-flex; }
+.row-menu { position: absolute; z-index: 30; top: calc(100% + 2px); right: 0; display: flex; flex-direction: column; min-width: 130px;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); }
+.row-menu[hidden] { display: none; }
+.row-menu button { display: flex; align-items: center; gap: 6px; font: inherit; font-size: 13px; text-align: left; padding: 6px 10px;
+  border: 0; border-radius: 5px; background: none; color: var(--text); cursor: pointer; white-space: nowrap; }
+.row-menu button:hover, .row-menu button:focus-visible { background: var(--accent-soft); }
+
+/* Params: collapsed to one line of chips, one toggle opens the full controls */
+.params-toggle { display: inline-flex; align-items: center; gap: 4px; font: inherit; font-size: 11px; text-transform: uppercase;
+  letter-spacing: 0.05em; font-weight: 600; color: var(--muted); background: none; border: 0; padding: 2px 0; cursor: pointer; }
+.params-toggle:hover { color: var(--text); }
+.pe-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; font-size: 12px; cursor: pointer; }
+.chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2);
+  border: 1px solid var(--border); white-space: nowrap; max-width: 100%; }
+.chip-k { color: var(--muted); }
+.chip-v { font-family: var(--mono); font-size: 11px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
+.chip-sw { width: 10px; height: 10px; border-radius: 3px; border: 1px solid var(--border-strong); flex: none; }
+
+/* Library search */
+.pe-search { display: block; margin-top: 8px; }
+.pe-search input { width: 100%; font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px;
+  background: var(--surface); color: var(--text); }
+.pe-library-head + .pe-search + .pe-list { margin-top: 6px; }
+
+/* Undo toast */
+.toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 12px;
+  padding: 8px 10px 8px 14px; border-radius: 10px; background: var(--text); color: var(--bg); font-size: 13px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3); max-width: calc(100vw - 24px); }
+.toast[hidden] { display: none; }
+.toast .btn { background: transparent; color: var(--bg); border-color: color-mix(in srgb, var(--bg) 45%, transparent); }
+
+/* Phones: the Selected card's one-line mini bar */
+.selbar { position: fixed; left: 0; right: 0; top: 0; z-index: 25; display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px calc(6px) 12px; padding-top: calc(6px + env(safe-area-inset-top)); background: var(--surface);
+  border-bottom: 1px solid var(--border-strong); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12); }
+.selbar[hidden] { display: none; }
+.selbar-name { font-family: var(--mono); font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
+.selbar-canvas { flex: 1; min-width: 40px; height: 10px; border-radius: 3px; background: #07080a; }
+
+/* Iris Bud: hidden until bud.js upgrades it (stays hidden if iris.julianverse.net isn't reachable). The wrapper is the
+   containing block for the bud's fixed corner (transform), so it can sit above the phone's Send bar. */
+iris-bud:not(:defined) { display: none; }
+.bud-lift { position: fixed; left: 0; right: 0; bottom: 0; height: 0; transform: translateZ(0); z-index: 40; }
+
+/* Desktop: a fixed-height app shell. Scenes + Library and the main column scroll on their own; the Selected card
+   sticks to the top of the main column and the board scrolls under it. */
+@media (min-width: 901px) {
+  body.lights-page { height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+  body.lights-page > .topbar, body.lights-page > .banner { flex: none; }
+  .pe-layout { flex: 1 1 auto; min-height: 0; align-items: stretch; padding-bottom: 0; }
+  .pe-library, .pe-main { overflow-y: auto; min-height: 0; padding-bottom: 20px; overscroll-behavior: contain; }
+  .pe-library { padding-right: 4px; }
+  .pe-main { padding-right: 6px; }
+  #selp { position: sticky; top: 0; z-index: 6; box-shadow: 0 6px 16px -10px rgba(0, 0, 0, 0.35); }
+}
+
+@media (max-width: 900px) {
+  .pe-search { display: none; }
+  /* 44 px tap targets for row and heading icons; the actions wrap under the name so the slot keeps room for it. */
+  .board .btn-icon, .board .dk .dk-x, .pe-chan .pe-stop, .pe-chan .pe-stop-slot { width: 44px; height: 44px; }
+  .board-head .btn-icon, #scene-delete-btn, #deck-clear-btn { width: 40px; height: 40px; }
+  .dk { flex-wrap: wrap; align-items: flex-start; }
+  .dk-main { flex: 1 1 100%; }
+  .dk-acts { width: 100%; justify-content: flex-start; margin: 0 -4px -4px; }
+  .pe-chan { flex-wrap: wrap; align-items: flex-start; }
+  .pe-chan-text { flex: 1 1 100%; }
+  .pe-acts { width: 100%; margin: 0 -2px -2px; }
+  .pe-acts .pe-stop-slot { display: none; }
+  .board { grid-template-columns: minmax(0, 1fr) 0 minmax(0, 1fr); }
+  .grp-row > .grp-head { flex-wrap: nowrap; }
+  .grp-row > .grp-head .btn-icon { width: 40px; height: 40px; }
+  .zh-deck .grp-note-text { display: none; }
+  .zh-live .grp-note-text { flex: 0 1 auto; }
+  .grp-toggle { min-width: 0; flex: 0 1 auto; }
+  .grp-toggle .plane-icon { display: none; }
+  .bh-space { height: 74px; }
+  .deck-actions .lbl, #stop-all-btn .lbl { display: none; }
+  .deck-actions .btn, #stop-all-btn { width: 40px; height: 40px; padding: 0; justify-content: center; }
+  .deck-actions .ic + .lbl { margin: 0; }
+  .deck-scene:empty { display: none; }
+  .head-rail .board-head { gap: 4px; }
+  #drive-all-btn { width: 40px; height: 40px; }
+  .send-btn { justify-content: center; }
+  .toast { bottom: calc(70px + env(safe-area-inset-bottom)); }
+  .bud-lift { bottom: calc(58px + env(safe-area-inset-bottom)); }
+  .act-sep { display: none; }
+}

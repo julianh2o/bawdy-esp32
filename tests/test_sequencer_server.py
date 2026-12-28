@@ -82,7 +82,12 @@ class TestWebServer(unittest.TestCase):
         _, js = self.get("/js/patterns.js")
         self.assertIn("lightd.deck", js)  # the deck lives in localStorage
         self.assertIn("/activate", js)  # Send on an unmodified scene activates it
-        self.assertNotIn('"PATCH"', js)  # no live param PATCHes any more
+        # Live drive is the one place that PATCHes runs (params only, no restart): exactly one PATCH call, inside
+        # driveSend.
+        self.assertEqual(js.count('"PATCH"'), 1)
+        drive = js[js.index("async function driveSend()"):]
+        drive = drive[:drive.index("\n}\n")]
+        self.assertIn('"PATCH"', drive)
         self.assertNotIn("deckOn", js)  # the orange deck boxes are gone: deck slots are clicked directly
         _, config = self.get("/js/config.js")
         self.assertIn("function wledLink", config)  # setup: IP links to the board's WLED page
@@ -91,6 +96,33 @@ class TestWebServer(unittest.TestCase):
         self.assertNotIn('href="/config"', dash)
         self.assertNotIn("setup-banner", dash)
         self.assertNotIn('href="/config"', html)
+
+    def test_lights_zones_live_drive_and_bud(self) -> None:
+        """Lights page v4: zone headings, load here, live drive, vendored icons, collapsed params, undo, Bud."""
+        _, html = self.get("/interface")
+        for id_ in ("params-toggle", "params-chips", "library-search", "drive-all-btn", "selbar", "toast", "bh-deck", "bh-lights"):
+            self.assertIn(f'id="{id_}"', html)
+        self.assertIn('src="https://iris.julianverse.net/bud.js"', html)
+        self.assertIn('<iris-bud service="lights"></iris-bud>', html)
+        self.assertIn('class="bud-lift"', html)  # lifted above the phone Send bar
+        _, js = self.get("/js/patterns.js")
+        for needle in ("function loadHere", "function toggleLiveDrive", "function toggleDeckDrive", "function clearKeys",
+                       "function restoreRuns", "zoneOf", "/identify", "navigator.vibrate"):
+            self.assertIn(needle, js)
+        self.assertNotIn("el(\"strong\", {}, c.id)", js)  # controller heads are gone
+        status, icons = self.get("/js/icons.js")
+        self.assertEqual(status, 200)
+        self.assertIn("ISC", icons)  # Lucide's license note travels with the vendored paths
+        for name in ("brush", "corner-down-right", "zap", "square", "play", "save", "save-plus", "trash", "x", "pencil",
+                     "sparkles", "plus"):
+            self.assertIn(f'"{name}"' if "-" in name else f"{name}:", icons)
+        _, css = self.get("/css/patterns.css")
+        self.assertIn("iris-bud:not(:defined)", css)  # no broken circle when iris isn't reachable
+        _, config = self.get("/js/config.js")
+        for needle in ("function renderZones", "zonesToFile", "zones: zonesToFile()"):
+            self.assertIn(needle, config)
+        _, config_html = self.get("/config")
+        self.assertIn('id="zones-list"', config_html)
 
     def test_page_pills_on_every_page(self) -> None:
         """Controls, Lights, Planes and Wand share one pill row, the current page marked; Setup (/config) stays

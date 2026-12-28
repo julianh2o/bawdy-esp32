@@ -22,8 +22,15 @@
 import { LuaFactory } from "https://cdn.jsdelivr.net/npm/wasmoon@1.16.0/+esm";
 import { initOutputSwitch, showOutput } from "./output_switch.js";
 import { initAssistant, askQuick } from "./assistant.js?v=2";
+import { icon, iconize } from "./icons.js?v=1";
 
 const API = "/engine/api";
+const PARAMS_OPEN_KEY = "lightd.params.open";
+const ZONES_OPEN_KEY = "lightd.deck.zonesOpen"; // zone id -> false when folded
+const DRIVE_MS = 125; // live drive: at most ~8 sends a second while a slider drags
+const LONG_PRESS_MS = 500;
+const UNDO_MS = 8000;
+const DRIVE_TIP = "Live drive: your edits play on these lights as you make them";
 const WASM_URL = "https://cdn.jsdelivr.net/npm/wasmoon@1.16.0/dist/glue.wasm";
 const POLL_MS = 2000;
 const PREVIEW_FPS = 30;
@@ -65,7 +72,14 @@ const S = {
   kind: "strip", // what the working copy's code defines: strip (pixel), plane (plane) or both
   previewPlane: "", // the plane the plane preview draws on
   planesOpen: true,
+  zones: [], // GET /controllers zones: [{id, name, area}] in display order
+  zonesOpen: {}, // zone id -> false when folded (remembered)
+  paramsOpen: false, // the full param controls (else one line of chips); remembered
   libFilter: "all",
+  libSearch: "",
+  // Live drive. live: strip/plane keys armed on the Lights side (never stored: no surprise pushes after a reload).
+  // deck: deck keys that follow the selection (stored with the deck).
+  drive: { live: new Set(), deck: new Set(), runs: new Map(), timer: null, last: 0, busy: false, again: false },
   online: false,
   schema: {}, // params declared by the working copy's code (last version that compiled)
   apiValues: {}, // the values API (/values), fed to type = "api" params in the preview
@@ -219,6 +233,7 @@ function setSel(sel, { count, reversed } = {}) {
   renderSelected();
   renderLibrary();
   renderBoard(true);
+  selectionChanged();
 }
 
 function makeSel(fields) {
@@ -361,7 +376,7 @@ function updateSelButtons() {
   for (const id of ["save-lib-btn", "save-btn"]) {
     const b = $(id);
     b.disabled = !s || (overwrite && !codeChanged(s));
-    b.textContent = overwrite ? "Save to library" : "Save to library…";
+    (b.querySelector(".lbl") || b).textContent = overwrite ? "Save to library" : "Save to library…";
     b.title = overwrite ? (codeChanged(s) ? `Overwrite ${s.name} in the library` : "No code changes to save (params aren't stored in patterns)")
       : "Save as a new library pattern";
   }
@@ -372,7 +387,7 @@ function updateSelButtons() {
   const lib = s && S.library.find((p) => p.name === s.name);
   const deletable = s?.source === "library" && lib && (!lib.builtin || lib.modified);
   del.hidden = !deletable;
-  del.textContent = lib?.modified ? "Revert" : "Delete";
+  (del.querySelector(".lbl") || del).textContent = lib?.modified ? "Revert" : "Delete";
   del.title = lib?.modified ? "Go back to the original built-in version" : `Delete ${s?.name || ""} from the library`;
   $("ed-reset-btn").disabled = !codeChanged(s);
 }
@@ -381,8 +396,9 @@ function updateSelButtons() {
 
 function renderParams() {
   const s = S.sel;
-  if (!s) { $("params-form").replaceChildren(); return; }
+  if (!s) { $("params-form").replaceChildren(); $("params-chips").replaceChildren(); return; }
   const names = Object.keys(S.schema).filter((name) => S.schema[name].type !== "api").sort();
+  renderParamChips(s, names);
   const rows = names.flatMap((name) => {
     const spec = S.schema[name];
     const isSet = Object.hasOwn(s.params, name);
@@ -392,7 +408,7 @@ function renderParams() {
       class: `btn btn-small btn-ghost pe-reset${isSet ? " set" : ""}`, type: "button",
       title: `Back to the default (${spec.default})`,
       "aria-label": `Reset ${spec.label || name}`,
-      onclick: () => { delete s.params[name]; pushPreviewParams(); renderParams(); updateSelMarkers(); },
+      onclick: () => { delete s.params[name]; pushPreviewParams(); renderParams(); updateSelMarkers(); selectionChanged(); },
     }, "↺");
     const set = (v) => {
       s.params[name] = v;
@@ -400,6 +416,8 @@ function renderParams() {
       reset.classList.add("set");
       pushPreviewParams();
       updateSelMarkers();
+      renderParamChips(s, names);
+      selectionChanged();
     };
     return [label, paramInput(spec, value, set, spec.label || name), reset];
   });
@@ -410,12 +428,49 @@ function renderParams() {
     el("span", { class: "pe-value" },
       el("input", {
         type: "range", min: 0, max: 100, value: pct, "aria-label": "Brightness",
-        oninput: (e) => { s.brightness = e.target.value / 100; num.textContent = `${e.target.value}%`; updateSelMarkers(); },
+        oninput: (e) => {
+          s.brightness = e.target.value / 100;
+          num.textContent = `${e.target.value}%`;
+          updateSelMarkers();
+          renderParamChips(s, names);
+          selectionChanged();
+        },
       }),
       num),
     el("span"));
   if (!names.length) rows.unshift(el("span", { class: "muted small pe-noparams" }, "This pattern has no params."));
   $("params-form").replaceChildren(...rows);
+}
+
+// Collapsed params: one line of name/value chips (no controls); the Params toggle opens the full controls.
+function renderParamChips(s, names) {
+  const chip = (name, value, title, swatch) => el("span", { class: "chip", title: title || name },
+    el("span", { class: "chip-k" }, name),
+    swatch ? el("span", { class: "chip-sw", style: `background:${swatch}` }) : null,
+    el("span", { class: "chip-v" }, value));
+  const chips = names.map((name) => {
+    const spec = S.schema[name];
+    const v = Object.hasOwn(s.params, name) ? s.params[name] : spec.default;
+    const label = name; // the compact param name; the long label goes in the tooltip
+    const long = spec.label || name;
+    if (spec.type === "color") return chip(label, String(v || "").toLowerCase(), `${long}: ${v}`, v || "#000");
+    if (spec.type === "boolean") return chip(label, v ? "on" : "off", long);
+    if (spec.type === "number") return chip(label, fmt(Number(v)), `${long}: ${v}`);
+    return chip(label, String(v ?? ""), long);
+  });
+  chips.push(chip("brightness", `${Math.round(s.brightness * 100)}%`, "Channel brightness, applied on Send"));
+  $("params-chips").replaceChildren(...chips);
+}
+
+function setParamsOpen(open) {
+  S.paramsOpen = open;
+  try { localStorage.setItem(PARAMS_OPEN_KEY, open ? "1" : "0"); } catch { /* storage unavailable */ }
+  $("params-form").hidden = !open;
+  $("params-chips").hidden = open;
+  const t = $("params-toggle");
+  t.setAttribute("aria-expanded", String(open));
+  t.title = open ? "Collapse the params to one line" : "Show every param's control";
+  t.querySelector("svg")?.replaceWith(icon(open ? "chevron-down" : "chevron-right", { size: 14 }));
 }
 
 function paramInput(spec, value, set, label) {
@@ -470,34 +525,287 @@ function resetParams() {
   pushPreviewParams();
   renderParams();
   updateSelMarkers();
+  selectionChanged();
 }
 
-// ---------- place on a deck line / Save to library ----------
+// ---------- place on a deck line / load here / Save to library ----------
 
-// Clicking an empty deck slot writes the working copy onto that line. The selection stays, so several
-// strips can be filled in a row. Replacing a staged line goes through its ×, then a click.
-function placeOn(target) {
-  const s = S.sel;
-  if (!s) return;
-  if (S.preview.compile && !S.preview.ok) { banner("The code doesn't compile yet; fix it in the editor first.", "err"); return; }
+// Why the selection can't go on this deck key ("" if it can).
+function placeProblem(target, s = S.sel) {
+  if (!s) return "Select a pattern first";
+  if (S.preview.compile && !S.preview.ok) return "The code doesn't compile yet; fix it in the editor first.";
   const onPlane = isPlaneKey(target);
   if (onPlane && S.kind === "strip") {
-    banner(`${s.name} has no plane(x, y, t, p, n) function, so it can't play on a plane. Pick a plane pattern (the ones with the plane icon), or + New → Plane pattern.`, "err", 6000);
-    return;
+    return `${s.name} has no plane(x, y, t, p, n) function, so it can't play on a plane. Pick a plane pattern (the ones with the plane icon), or + New → Plane pattern.`;
   }
   if (!onPlane && S.kind === "plane") {
-    banner(`${s.name} is a plane pattern (it only has plane()), so it plays on planes, not along a strip. Put it on a plane line above.`, "err", 6000);
-    return;
+    return `${s.name} is a plane pattern (it only has plane()), so it plays on planes, not along a strip.`;
   }
-  const ch = onPlane ? null : channel(target);
-  if (ch && !ch.on_board) return;
+  if (onPlane && !S.planes.some((p) => p.id === planeIdOf(target))) return "That plane is gone.";
+  if (!onPlane && !channel(target)?.on_board) return "This channel isn't on the board.";
+  return "";
+}
+
+// Write the working copy onto a deck line (no checks, no render).
+function putOn(target) {
+  const s = S.sel;
   const edited = codeChanged(s) || paramsChanged(s);
   const from = s.source === "new" ? "new" : edited ? "edited" : s.source === "library" ? "library" : "copied";
   const code = unsavedCode(s) ? s.code : null;
   S.deck[target] = { pattern: s.name, code, params: { ...s.params }, brightness: s.brightness, from };
+}
+
+// Clicking an empty deck slot writes the working copy onto that line. The selection stays, so several
+// strips can be filled in a row. Replacing a staged line: its load-here arrow (or its ×, then a click).
+function placeOn(target) {
+  const s = S.sel;
+  if (!s) return;
+  const why = placeProblem(target);
+  if (why) { banner(why, "err", 6000); return; }
+  putOn(target);
   saveDeck();
   renderBoard(true);
   banner(`Placed ${s.name} on ${chName(target)}'s deck line. Send ▶ to play it.`, "ok", 2500);
+}
+
+// Load here (↳): the selection onto these deck lines at once, replacing what was there.
+function loadHere(keys, label) {
+  const s = S.sel;
+  const ok = keys.filter((k) => !placeProblem(k));
+  if (!s || !ok.length) return;
+  for (const k of ok) putOn(k);
+  saveDeck();
+  renderBoard(true);
+  banner(`Loaded ${s.name} into ${ok.length === 1 ? `${chName(ok[0])}'s deck line` : `${plural(ok.length, "deck line")} (${label})`}. Send ▶ to play.`, "ok", 2500);
+}
+
+// ---------- live drive ----------
+
+// Deck side: a slot armed with ⚡ follows the selection (deck only; nothing plays until Send).
+function toggleDeckDrive(t) {
+  const on = !S.drive.deck.has(t);
+  if (on) S.drive.deck.add(t);
+  else S.drive.deck.delete(t);
+  if (on && S.sel && !placeProblem(t)) putOn(t);
+  saveDeck();
+  renderBoard(true);
+  banner(on ? `${chName(t)}'s deck line now follows the selection.` : `${chName(t)}'s deck line stopped following the selection.`, "ok", 2200);
+}
+
+// Lights side: armed strips/planes play the selection as you edit it (no Send). Arming is kept when the selection
+// changes, so you can browse the library on the live lights.
+function toggleLiveDrive(keys, label) {
+  if (!keys.length) return;
+  const off = keys.every((k) => S.drive.live.has(k));
+  for (const k of keys) {
+    if (off) S.drive.live.delete(k);
+    else S.drive.live.add(k);
+  }
+  if (!S.drive.live.size) S.drive.runs.clear();
+  renderBoard(true);
+  if (off) banner(`Live drive off for ${label}. What's playing stays.`, "ok", 2200);
+  else {
+    banner(S.sel ? `Live drive on for ${label}: ${S.sel.name} plays there as you edit it.` : `Live drive armed for ${label}: pick a pattern and it plays there.`, "warn", 3500);
+    scheduleDrive();
+  }
+}
+
+function updateDriveButtons() {
+  const keys = allDriveKeys();
+  const on = keys.length > 0 && keys.every((k) => S.drive.live.has(k));
+  const some = S.drive.live.size > 0;
+  for (const id of ["drive-all-btn", "selbar-drive"]) {
+    const b = $(id);
+    if (!b) continue;
+    b.classList.toggle("on", on);
+    b.classList.toggle("some", some && !on);
+    b.setAttribute("aria-pressed", String(on));
+    b.title = on ? "Live drive is on for every light. Click to stop" : some ? `${DRIVE_TIP} (${S.drive.live.size} armed; click to arm every light)` : `${DRIVE_TIP} (every light)`;
+    b.setAttribute("aria-label", on ? "Stop live drive on every light" : "Live drive every light");
+  }
+  document.body.classList.toggle("driving", some);
+}
+
+// Something about the selection changed (picked, a param, brightness, code): follow it on armed deck lines and
+// push it to armed lights, throttled.
+function selectionChanged() {
+  if (!S.drive.deck.size && !S.drive.live.size) return;
+  scheduleDrive();
+}
+
+function scheduleDrive() {
+  if (S.drive.timer) return;
+  const wait = Math.max(0, DRIVE_MS - (performance.now() - S.drive.last));
+  S.drive.timer = setTimeout(driveTick, wait);
+}
+
+async function driveTick() {
+  S.drive.timer = null;
+  if (S.drive.busy) { S.drive.again = true; return; }
+  S.drive.last = performance.now();
+  if (S.sel && S.drive.deck.size) followOnDeck();
+  if (!S.sel || !S.drive.live.size) return;
+  S.drive.busy = true;
+  try {
+    await driveSend();
+  } finally {
+    S.drive.busy = false;
+    if (S.drive.again) { S.drive.again = false; scheduleDrive(); }
+  }
+}
+
+function followOnDeck() {
+  let changed = false;
+  for (const t of S.drive.deck) {
+    if (placeProblem(t)) continue;
+    const before = JSON.stringify(S.deck[t] || null);
+    putOn(t);
+    if (JSON.stringify(S.deck[t]) !== before) changed = true;
+  }
+  if (changed) { saveDeck(); renderBoard(true); }
+}
+
+// Every non-api param with its current value (defaults filled in): PATCH merges, so a reset param must be sent too.
+function fullParams(s) {
+  const out = { ...s.params };
+  for (const [k, spec] of Object.entries(S.schema)) {
+    if (spec.type === "api") { delete out[k]; continue; }
+    if (out[k] === undefined || out[k] === null) out[k] = spec.default;
+  }
+  for (const k of Object.keys(out)) if (out[k] === undefined || out[k] === null) delete out[k];
+  return out;
+}
+
+let driveRefreshTimer = null;
+function refreshSoon() {
+  clearTimeout(driveRefreshTimer);
+  driveRefreshTimer = setTimeout(refreshLive, 600);
+}
+
+// Live drive's only write path. Params (and brightness) go over PATCH /runs/<id>, cheap and without a restart; a new
+// pattern, new code or new targets re-POST the run, and only once the code compiles in the browser preview. The first
+// push always starts a fresh run, so a scene's run stops being the scene's, like any edit.
+async function driveSend() {
+  const s = S.sel;
+  if (!s || (S.preview.compile && !S.preview.ok)) return;
+  const params = fullParams(s);
+  const pkey = JSON.stringify(params);
+  const unsaved = unsavedCode(s);
+  const ident = unsaved ? `code:${s.code}` : `lib:${s.name}`;
+  const groups = [];
+  if (S.kind !== "plane") {
+    const strips = [...S.drive.live].filter((k) => !isPlaneKey(k) && channel(k)?.on_board).sort();
+    if (strips.length) groups.push({ key: "strips", targets: strips, sig: strips.join(",") });
+  }
+  if (S.kind !== "strip") {
+    for (const k of [...S.drive.live].filter(isPlaneKey).sort()) {
+      if (S.planes.some((p) => p.id === planeIdOf(k))) groups.push({ key: k, plane: planeIdOf(k), sig: k });
+    }
+  }
+  const errors = [];
+  for (const g of groups) {
+    const have = S.drive.runs.get(g.key);
+    let alive = false;
+    if (have && have.sig === g.sig && have.ident === ident) {
+      const r = (g.plane ? S.planeRuns : S.runs).find((x) => x.id === have.id);
+      if (r) have.seen = true;
+      alive = r ? (g.plane ? true : g.targets.every((t) => r.targets.includes(t))) : !have.seen && Date.now() - have.at < 6000;
+    }
+    try {
+      if (alive) {
+        if (have.params === pkey && sameLevel(have.brightness, s.brightness)) continue;
+        const body = { params };
+        if (g.plane) body.brightness = s.brightness;
+        await api("PATCH", `/runs/${encodeURIComponent(have.id)}`, body);
+        if (!g.plane && !sameLevel(have.brightness, s.brightness)) await api("PUT", "/brightness", { targets: g.targets, brightness: s.brightness });
+        Object.assign(have, { params: pkey, brightness: s.brightness });
+      } else {
+        const body = g.plane ? { plane: g.plane, params, brightness: s.brightness } : { targets: g.targets, params };
+        if (unsaved) body.source = s.code;
+        else body.pattern = s.name;
+        const run = await api("POST", "/runs", body);
+        if (unsaved) S.sentCode.set(run.id, s.code);
+        if (!g.plane) await api("PUT", "/brightness", { targets: g.targets, brightness: s.brightness });
+        S.drive.runs.set(g.key, { id: run.id, sig: g.sig, ident, params: pkey, brightness: s.brightness, at: Date.now(), seen: false });
+      }
+    } catch (e) {
+      S.drive.runs.delete(g.key);
+      errors.push(`${s.name} on ${g.plane ? planeName(g.plane) : plural(g.targets.length, "strip")}: ${e.message}`);
+    }
+  }
+  if (errors.length) banner(`Live drive: ${errors.join("; ")}`, "err", 5000);
+  if (groups.length) refreshSoon();
+}
+
+// ---------- undo toast (Clear, Stop all, per-strip stop) ----------
+
+let toastTimer = null;
+function toast(text, undo) {
+  const t = $("toast");
+  clearTimeout(toastTimer);
+  $("toast-text").textContent = text;
+  const btn = $("toast-undo");
+  btn.hidden = !undo;
+  btn.onclick = async () => { t.hidden = true; clearTimeout(toastTimer); await undo(); };
+  t.hidden = false;
+  toastTimer = setTimeout(() => { t.hidden = true; }, UNDO_MS);
+}
+
+// What's playing (on these strips, or everywhere), in a form Undo can re-post.
+function snapshotRuns(targets = null) {
+  const strips = [];
+  for (const r of S.runs) {
+    const ts = targets ? r.targets.filter((t) => targets.includes(t)) : r.targets;
+    if (!ts.length) continue;
+    strips.push({ targets: ts, pattern: r.pattern || null, code: r.pattern ? null : S.sentCode.get(r.id) ?? null,
+      params: r.params || {}, scene: r.scene || null, levels: Object.fromEntries(ts.map((t) => [t, channel(t)?.brightness ?? 1])) });
+  }
+  const planes = targets ? [] : S.planeRuns.map((r) => ({ plane: r.plane, pattern: r.pattern || null,
+    code: r.pattern ? null : S.sentCode.get(r.id) ?? null, params: r.params || {}, brightness: r.brightness ?? 1, scene: r.scene || null }));
+  const scenes = targets ? [] : S.scenes.filter((sc) => sc.active).map((sc) => sc.name);
+  return { strips, planes, scenes };
+}
+
+async function restoreRuns(snap) {
+  const errors = [];
+  let lost = 0;
+  for (const name of snap.scenes) {
+    try { await api("POST", `/scenes/${encodeURIComponent(name)}/activate`); } catch (e) { errors.push(`${name}: ${e.message}`); }
+  }
+  const viaScene = (r) => r.scene && snap.scenes.includes(r.scene);
+  for (const r of snap.strips) {
+    if (viaScene(r)) continue;
+    if (!r.pattern && !r.code) { lost += r.targets.length; continue; }
+    const body = { targets: r.targets, params: r.params };
+    if (r.code) body.source = r.code;
+    else body.pattern = r.pattern;
+    try {
+      const run = await api("POST", "/runs", body);
+      if (r.code) S.sentCode.set(run.id, r.code);
+      const byLevel = new Map();
+      for (const [t, lv] of Object.entries(r.levels)) byLevel.set(lv, [...(byLevel.get(lv) || []), t]);
+      for (const [lv, ts] of byLevel) await api("PUT", "/brightness", { targets: ts, brightness: lv });
+    } catch (e) {
+      errors.push(`${r.pattern || "editor code"}: ${e.message}`);
+    }
+  }
+  for (const r of snap.planes) {
+    if (viaScene(r)) continue;
+    if (!r.pattern && !r.code) { lost++; continue; }
+    const body = { plane: r.plane, params: r.params, brightness: r.brightness };
+    if (r.code) body.source = r.code;
+    else body.pattern = r.pattern;
+    try {
+      const run = await api("POST", "/runs", body);
+      if (r.code) S.sentCode.set(run.id, r.code);
+    } catch (e) {
+      errors.push(`${r.pattern || "editor code"} on ${planeName(r.plane)}: ${e.message}`);
+    }
+  }
+  await refreshLive();
+  if (errors.length) banner(`Undo: not everything came back: ${errors.join("; ")}`, "err");
+  else if (lost) banner(`Back, except ${plural(lost, "light")} that played code started elsewhere (lightd doesn't hand that code out).`, "warn", 6000);
+  else banner("Back as it was.", "ok", 2000);
 }
 
 async function saveToLibrary() {
@@ -829,6 +1137,7 @@ function compilePreview() {
   }
   updatePreviewMode();
   updateSelMarkers();
+  if (!err) selectionChanged(); // code edits play on live-driven lights once they compile
 }
 
 function pushPreviewParams() {
@@ -912,6 +1221,7 @@ function drawPreview(now) {
   }
   if (S.preview.error) { S.preview.error = null; showError(null); }
   paintStrip(big, data, count);
+  if (!$("selbar").hidden) paintStrip($("selbar-canvas"), data, count);
   if (showFull) {
     paintStrip(full, data, count, { gaps: true });
     $("preview-time").textContent = `t = ${t.toFixed(1)} (${new Date(t * 1000).toLocaleTimeString()})`;
@@ -1136,7 +1446,8 @@ function renderLibrary() {
   $("library-filter").hidden = !showFilter;
   const filter = showFilter ? S.libFilter : "all";
   for (const b of $("library-filter").querySelectorAll("[data-filter]")) b.classList.toggle("on", b.dataset.filter === filter);
-  const mine = all.filter((p) => filter === "all" || (filter === "planes" ? planeKinds.has(p.kind) : p.kind !== "plane"));
+  const mine = all.filter((p) => filter === "all" || (filter === "planes" ? planeKinds.has(p.kind) : p.kind !== "plane"))
+    .filter((p) => !S.libSearch || p.name.includes(S.libSearch));
   const current = S.sel?.source === "library" ? S.sel.name : null;
   const icon = (p) => {
     if (!planeKinds.has(p.kind)) return null;
@@ -1154,7 +1465,7 @@ function renderLibrary() {
     p.modified ? el("span", { class: "tag", title: "Your edited copy is used instead of the built-in" }, "edited") : null,
     p.error ? el("span", { class: "tag err" }, "error") : null);
   $("library-list").replaceChildren(
-    ...(mine.length ? mine.map(item) : [el("div", { class: "muted small" }, all.length ? "None of that kind." : "Nothing saved yet.")]),
+    ...(mine.length ? mine.map(item) : [el("div", { class: "muted small" }, S.libSearch ? `Nothing matches “${S.libSearch}”.` : all.length ? "None of that kind." : "Nothing saved yet.")]),
   );
   // Narrow screens: the same library as a dropdown; picking a pattern selects it.
   const label = (p) => `${planeKinds.has(p.kind) ? "▦ " : ""}${p.name}${p.modified ? " (edited)" : ""}${p.error ? " (error)" : ""}`;
@@ -1234,7 +1545,7 @@ function saveDeck() {
   try {
     const runIds = new Set([...S.runs, ...S.planeRuns].map((r) => r.id));
     localStorage.setItem(DECK_KEY, JSON.stringify({
-      deck: S.deck, scene: S.deckScene,
+      deck: S.deck, scene: S.deckScene, drive: [...S.drive.deck],
       sent: [...S.sentCode].filter(([id]) => runIds.has(id) || !S.runs.length),
     }));
   } catch { /* storage unavailable or full */ }
@@ -1247,13 +1558,36 @@ function loadDeck() {
     // Stored "on" (the old orange deck boxes) is ignored: deck slots are clicked directly now.
     S.deckScene = d.scene || null;
     S.sentCode = new Map(Array.isArray(d.sent) ? d.sent : []);
+    // Deck-slot live drive is remembered with the deck (it only stages; nothing plays until Send).
+    S.drive.deck = new Set(Array.isArray(d.drive) ? d.drive.filter((k) => typeof k === "string") : []);
   } catch { /* start empty */ }
   for (const [t, l] of Object.entries(S.deck)) if (!l || !l.pattern) delete S.deck[t];
 }
 
 function clearDeck() {
+  const before = { deck: JSON.parse(JSON.stringify(S.deck)), scene: S.deckScene };
+  const n = Object.values(S.deck).filter(Boolean).length;
   S.deck = {};
   S.deckScene = null;
+  saveDeck();
+  renderScenes();
+  renderBoard(true);
+  if (n || before.scene) toast(`Cleared the deck (${plural(n, "line")}).`, () => restoreDeck(before));
+}
+
+// Clear just these deck lines (a zone's), with undo.
+function clearKeys(keys, label) {
+  const before = { deck: JSON.parse(JSON.stringify(S.deck)), scene: S.deckScene };
+  const n = keys.filter((k) => S.deck[k]).length;
+  for (const k of keys) delete S.deck[k];
+  saveDeck();
+  renderBoard(true);
+  if (n) toast(`Cleared ${label}'s deck lines (${n}).`, () => restoreDeck(before));
+}
+
+function restoreDeck(before) {
+  S.deck = before.deck;
+  S.deckScene = before.scene;
   saveDeck();
   renderScenes();
   renderBoard(true);
@@ -1409,6 +1743,7 @@ async function loadControllers() {
   await fresh("controllers", () => api("GET", "/controllers"), (res) => {
     if (res instanceof Error) { S.online = false; return; }
     S.controllers = res.controllers;
+    if (Array.isArray(res.zones)) S.zones = res.zones;
     S.online = true;
   });
 }
@@ -1474,11 +1809,72 @@ function coveringPlanes(target) {
 
 const coverText = (c, strip = "") => `${c.name} covers ${c.mapped}${c.total ? ` of ${c.total}` : ""} LEDs${strip ? ` of ${strip}` : ""}; the plane pattern wins there`;
 
+// ---------- the board: planes, then zones; one row per strip ----------
+
+const DEFAULT_ZONES = [{ id: "inside", name: "Inside", area: "inside" }, { id: "outside", name: "Outside", area: "outside" }];
+const zoneList = () => (S.zones.length ? S.zones : DEFAULT_ZONES);
+// A strip's zone; anything unknown sits in the built-in Inside zone (what lightd reports too).
+const zoneOf = (ch) => (zoneList().some((z) => z.id === ch.zone) ? ch.zone : "inside");
+const zoneOpen = (zid) => S.zonesOpen[zid] !== false;
+const controllerOf = (target) => S.controllers.find((c) => c.id === target.split("/")[0]);
+const allDriveKeys = () => [...S.planes.map((p) => PLANE_PREFIX + p.id), ...channels().filter((ch) => ch.on_board).map((ch) => ch.target)];
+
+function toggleZone(zid) {
+  if (zoneOpen(zid)) S.zonesOpen[zid] = false;
+  else delete S.zonesOpen[zid];
+  try { localStorage.setItem(ZONES_OPEN_KEY, JSON.stringify(S.zonesOpen)); } catch { /* storage unavailable */ }
+  renderBoard(true);
+}
+
+function togglePlanes() {
+  S.planesOpen = !S.planesOpen;
+  try { localStorage.setItem(PLANES_OPEN_KEY, S.planesOpen ? "1" : "0"); } catch { /* storage unavailable */ }
+  renderBoard(true);
+}
+
+/** An icon button. off: looks disabled but still explains itself on click (disabled buttons show no tooltip). */
+function actBtn(name, label, onclick, { cls = "", off = false, pressed, title } = {}) {
+  const b = el("button", {
+    class: `btn btn-small btn-ghost btn-icon ${cls}${off ? " is-off" : ""}`, type: "button",
+    "aria-label": label, title: title || label, "aria-disabled": off ? "true" : undefined,
+    onclick: (e) => { e.stopPropagation(); onclick(e); },
+  });
+  if (pressed !== undefined) b.setAttribute("aria-pressed", String(!!pressed));
+  b.append(icon(name));
+  return b;
+}
+
+function offlineDot(target) {
+  const c = controllerOf(target);
+  if (!c || c.online) return null;
+  return el("span", { class: "off-dot", title: `${c.name || c.id} is offline${c.error ? `: ${c.error}` : ""}`, "aria-label": "board offline" });
+}
+
+function loadHereBtn(keys, label) {
+  const okKeys = keys.filter((k) => !placeProblem(k));
+  const why = !S.sel ? "Select a pattern first" : okKeys.length ? "" : placeProblem(keys[0]) || "Nothing here can take it";
+  return actBtn("corner-down-right", okKeys.length ? `Load ${S.sel.name} here (${label})` : `Load here: ${why}`,
+    () => (okKeys.length ? loadHere(okKeys, label) : banner(why, "err", 4000)), { cls: "lh-btn", off: !okKeys.length });
+}
+
+function deckDriveBtn(t, name) {
+  const on = S.drive.deck.has(t);
+  return actBtn("zap", on ? `Stop following the selection on ${name}'s deck line` : `Live drive this deck line: the selection loads into it as you change it (shift-click or long-press the slot too)`,
+    () => toggleDeckDrive(t), { cls: `drive-btn${on ? " on" : ""}`, pressed: on });
+}
+
+function liveDriveBtn(keys, label) {
+  const usable = keys.filter((k) => (isPlaneKey(k) ? true : channel(k)?.on_board));
+  const on = usable.length > 0 && usable.every((k) => S.drive.live.has(k));
+  return actBtn("zap", on ? `Live drive is on for ${label}. Click to stop` : `${DRIVE_TIP} (${label})`,
+    () => toggleLiveDrive(usable, label), { cls: `drive-btn${on ? " on" : ""}`, pressed: on, off: !usable.length });
+}
+
 function renderBoard(force = false) {
-  const sig = JSON.stringify([S.online, S.controllers, S.runs.map((r) => [r.id, r.targets, r.pattern, r.scene, r.params, !!r.error]),
-    S.deck, S.deckScene, S.sel && [S.sel.source, S.sel.target, S.sel.name, S.kind], [...S.sources.keys()].length, S.scenes.map((s) => s.name),
+  const sig = JSON.stringify([S.online, S.controllers, S.zones, S.zonesOpen, S.runs.map((r) => [r.id, r.targets, r.pattern, r.scene, r.params, !!r.error]),
+    S.deck, S.deckScene, S.sel && [S.sel.source, S.sel.target, S.sel.name, S.kind, S.preview.ok], [...S.sources.keys()].length, S.scenes.map((s) => s.name),
     S.planes.map((p) => [p.id, p.name, p.leds, p.rev]), S.planeRuns.map((r) => [r.id, r.plane, r.pattern, r.scene, r.params, r.brightness, !!r.error]),
-    S.superseded, S.planesOpen]);
+    S.superseded, S.planesOpen, [...S.drive.live], [...S.drive.deck]]);
   if (!force && sig === S.boardSig) return;
   S.boardSig = sig;
   const rows = [];
@@ -1488,42 +1884,141 @@ function renderBoard(force = false) {
     rows.push(el("div", { class: "board-empty" }, "No controllers."));
   } else {
     if (S.planes.length) {
-      // Planes first, in a group that folds away (remembered).
+      // Planes first, in their own group that folds away (remembered).
       const staged = S.planes.filter((p) => S.deck[PLANE_PREFIX + p.id]).length;
       const playing = S.planes.filter((p) => S.planeRuns.some((r) => r.plane === p.id)).length;
-      const toggle = () => { S.planesOpen = !S.planesOpen; localStorage.setItem(PLANES_OPEN_KEY, S.planesOpen ? "1" : "0"); renderBoard(true); };
-      rows.push(el("div", {
-        class: "grp-head planes-head", role: "button", tabindex: 0, "aria-expanded": String(S.planesOpen),
-        title: S.planesOpen ? "Fold the planes away" : "Show the planes",
-        onclick: toggle, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } },
-      },
-      el("span", { class: "disclose", "aria-hidden": "true" }, S.planesOpen ? "▾" : "▸"),
-      el("strong", {}, "Planes"),
-      el("span", { class: "muted small" }, [plural(S.planes.length, "plane"), staged ? `${staged} on deck` : "", playing ? `${playing} playing` : ""].filter(Boolean).join(" · "))));
+      rows.push(groupHead({
+        open: S.planesOpen, toggle: togglePlanes, name: "Planes", icon: true,
+        deckNote: [plural(S.planes.length, "plane"), staged ? `${staged} on deck` : ""].filter(Boolean).join(" · "),
+        liveNote: `${playing} playing`, keys: S.planes.map((p) => PLANE_PREFIX + p.id), label: "every plane",
+      }));
       if (S.planesOpen) for (const p of S.planes) rows.push(planeRow(p));
     }
-    for (const c of S.controllers) {
-      rows.push(el("div", { class: "grp-head" },
-        el("strong", {}, c.id),
-        c.name ? el("span", { class: "muted small" }, c.name) : null,
-        el("span", { class: "spacer" }),
-        el("span", { class: `tag ${c.online ? "ok" : "warn"}`, title: c.error || "" }, c.online ? "online" : "offline")));
-      if (!c.channels.length) {
-        rows.push(el("div", { class: "grp-note muted small" }, c.online ? "No LED outputs reported." : "Channels appear once the board is reachable."));
-      }
-      for (const ch of c.channels) rows.push(stripRow(ch));
+    const all = channels();
+    for (const z of zoneList()) {
+      const strips = all.filter((ch) => zoneOf(ch) === z.id);
+      if (!strips.length) continue; // empty zones stay hidden
+      const keys = strips.map((ch) => ch.target);
+      const staged = keys.filter((k) => S.deck[k]).length;
+      rows.push(groupHead({
+        open: zoneOpen(z.id), toggle: () => toggleZone(z.id), name: z.name, zone: z,
+        deckNote: staged ? `${staged} on deck` : "", liveNote: `${strips.filter((ch) => runOn(ch.target)).length} playing`,
+        keys, label: z.name,
+      }));
+      if (zoneOpen(z.id)) for (const ch of strips) rows.push(stripRow(ch));
+    }
+    const dark = S.controllers.filter((c) => !c.channels.length);
+    if (dark.length) {
+      rows.push(el("div", { class: "grp-note muted small" },
+        `Not reachable yet (strips appear once they answer): ${dark.map((c) => c.name || c.id).join(", ")}`));
     }
   }
   $("board-rows").replaceChildren(...rows);
-  // Every row gets an explicit grid row (--r), so the Send rail can span the whole gutter column and the
-  // button stays sticky in it while the arrows sit underneath. The two panel frames span the same rows behind everything.
+  // Every row gets an explicit grid row (--r). The Send rail, both header rails and both panel frames span every row,
+  // so the headers and Send stay pinned (sticky) inside them while the board scrolls.
   rows.forEach((r, i) => r.style.setProperty("--r", String(i + 2)));
-  $("send-rail").style.gridRow = `1 / span ${rows.length + 1}`;
-  $("tint-deck").style.gridRow = `1 / span ${rows.length + 1}`;
-  $("tint-live").style.gridRow = `1 / span ${rows.length + 1}`;
+  for (const id of ["send-rail", "bh-deck", "bh-lights", "tint-deck", "tint-live"]) $(id).style.gridRow = `1 / span ${rows.length + 1}`;
   renderDeckHead();
   updateSendButton();
+  updateDriveButtons();
   ensureSources();
+}
+
+// A zone (or the planes group) heading: fold toggle, name, counts; load here + clear on the deck side, ⚡ on the live side.
+function groupHead({ open, toggle, name, zone, icon: planeIcon, deckNote, liveNote, keys, label }) {
+  const disclose = el("button", {
+    class: "grp-toggle", type: "button", "aria-expanded": String(open),
+    title: open ? `Fold ${name} away` : `Show ${name}`, onclick: toggle,
+  }, icon(open ? "chevron-down" : "chevron-right", { size: 14 }), planeIcon ? planeIconEl() : null, el("strong", {}, name));
+  const staged = keys.filter((k) => S.deck[k]);
+  const deckSide = el("div", { class: "grp-head zh-deck" },
+    disclose,
+    zone?.area === "outside" && zone.id !== "outside" ? el("span", { class: "tag area-tag", title: "Counts as outside for scenes" }, "outside") : null,
+    deckNote ? el("span", { class: "muted small grp-note-text" }, deckNote) : null,
+    el("span", { class: "spacer" }),
+    loadHereBtn(keys, label),
+    actBtn("brush", staged.length ? `Clear ${name}'s deck lines` : `Nothing on deck in ${name}`,
+      () => (staged.length ? clearKeys(staged, name) : null), { cls: "clear-btn", off: !staged.length }));
+  const liveSide = el("div", { class: "grp-head zh-live" },
+    el("strong", { class: "zh-name" }, name),
+    el("span", { class: "muted small grp-note-text" }, liveNote),
+    el("span", { class: "spacer" }),
+    // same three slots as a row's actions, so the bolts line up in one column
+    el("span", { class: "pe-acts" }, liveDriveBtn(keys, label), el("span", { class: "pe-stop-slot" }), el("span", { class: "pe-stop-slot" })));
+  return el("div", { class: `dk-row grp-row${zone ? "" : " planes-head"}`, dataset: { zone: zone?.id || "planes" } }, deckSide, liveSide);
+}
+
+function planeIconEl() {
+  const span = el("span");
+  span.innerHTML = PLANE_ICON;
+  return span.firstChild;
+}
+
+// A deck slot: the strip (or plane) name first, then what's staged, with load here / live drive / clear on the right.
+// Empty slots: click to place the selection. Staged: click to select. Shift-click or long-press: deck live drive.
+function deckSlot(t, { name, usable, count, reversed, plane }) {
+  const line = S.deck[t];
+  const isSel = S.sel?.source === "deck" && S.sel.target === t;
+  const armed = S.drive.deck.has(t);
+  const why = S.sel ? placeProblem(t) : "";
+  const placeable = !line && !!S.sel && !why;
+  const activate = (e) => {
+    if (e.shiftKey) { toggleDeckDrive(t); return; }
+    if (line) selectDeck(t);
+    else if (placeable) placeOn(t);
+    else if (S.sel && why) banner(why, "err", 4000);
+  };
+  const head = el("span", { class: "dk-strip" },
+    offlineDot(plane ? "" : t),
+    el("span", { class: "dk-strip-name" }, name),
+    isSel ? el("span", { class: "tag sel-on" }, "selected") : null,
+    armed ? el("span", { class: "tag drive-tag", title: "This deck line follows the selection" }, "follows") : null);
+  const body = line
+    ? [el("span", { class: "dk-name" }, line.pattern,
+        el("span", { class: "muted small" }, ` · ${line.from || "on deck"}`),
+        line.code ? el("span", { class: "tag warn dk-unsaved", title: "Unsaved code: Send plays it, but it can't go in a scene until it's saved to the library" }, "unsaved") : null,
+        (line.brightness ?? 1) < 1 ? el("span", { class: "muted small" }, ` · ${Math.round(line.brightness * 100)}%`) : null,
+        ...(plane ? [] : coveringPlanes(t).map((c) => el("span", { class: "tag cover", title: coverText(c) }, `${c.name}: ${c.mapped} LEDs`)))),
+      miniCanvas(plane
+        ? { plane, pattern: line.code ? null : line.pattern, code: line.code, params: line.params }
+        : { pattern: line.code ? null : line.pattern, code: line.code, params: line.params, count, reversed }, plane ? "plane-mini" : "")]
+    : [el("span", { class: "dk-blank" }, !usable ? "not on board" : placeable ? "" : "empty"),
+      placeable ? el("span", { class: "dk-hint" }, `put ${S.sel.name} here`) : null];
+  const acts = el("span", { class: "dk-acts" },
+    usable ? loadHereBtn([t], name) : null,
+    usable ? deckDriveBtn(t, name) : null,
+    line ? actBtn("x", `Empty ${name}'s deck line (Send leaves it alone)`, () => unstage(t), { cls: "dk-x" }) : null);
+  const slot = el("div", {
+    class: `dk ${line ? "staged" : "empty"}${placeable ? " placeable" : ""}${isSel ? " sel" : ""}${armed ? " armed" : ""}`,
+    role: usable ? "button" : undefined, tabindex: usable ? 0 : undefined,
+    title: line ? `${line.pattern} · click to select it · shift-click or long-press: live drive`
+      : !usable ? "This channel isn't on the board" : placeable ? `Put ${S.sel.name} on ${name}` : S.sel ? why : "Select a pattern first",
+    "aria-label": `${name} deck line: ${line ? line.pattern : "empty"}`,
+    onclick: (e) => { if (!usable || e.target.closest("button") || slot._longPressed) { slot._longPressed = false; return; } activate(e); },
+    onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); activate(e); } },
+  }, el("div", { class: "dk-main" }, head, ...body), acts);
+  if (usable) onLongPress(slot, () => toggleDeckDrive(t));
+  return slot;
+}
+
+/** Long-press (LONG_PRESS_MS, with a little haptic tap where supported). The click that follows is swallowed. */
+function onLongPress(node, fn) {
+  let timer = null, x = 0, y = 0;
+  const cancel = () => { clearTimeout(timer); timer = null; };
+  node.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest("button")) return;
+    x = e.clientX; y = e.clientY;
+    cancel();
+    timer = setTimeout(() => {
+      timer = null;
+      node._longPressed = true;
+      try { navigator.vibrate?.(15); } catch { /* not supported */ }
+      fn();
+    }, LONG_PRESS_MS);
+  });
+  node.addEventListener("pointermove", (e) => { if (timer && Math.hypot(e.clientX - x, e.clientY - y) > 10) cancel(); });
+  for (const ev of ["pointerup", "pointercancel", "pointerleave"]) node.addEventListener(ev, cancel);
+  node.addEventListener("contextmenu", (e) => { if (node._longPressed) e.preventDefault(); });
 }
 
 // A plane's row: its deck line (plane patterns only), the arrow, and what it plays now.
@@ -1532,60 +2027,29 @@ function planeRow(p) {
   const line = S.deck[t];
   const run = runOn(t);
   const pending = line && !lineMatches(t, line);
-  const isSel = (S.sel?.source === "deck" || S.sel?.source === "live") && S.sel.target === t;
-  const placeable = !line && !!S.sel;
-  const slot = line
-    ? el("div", {
-        class: `dk staged${isSel && S.sel.source === "deck" ? " sel" : ""}`, role: "button", tabindex: 0,
-        title: `${line.pattern} · click to select it`,
-        onclick: (e) => { if (!e.target.closest("button")) selectDeck(t); },
-        onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); selectDeck(t); } },
-      },
-      el("div", { class: "dk-main" },
-        el("span", { class: "dk-name" }, line.pattern,
-          el("span", { class: "muted small" }, ` · ${line.from || "on deck"}`),
-          isSel && S.sel.source === "deck" ? el("span", { class: "tag sel-on" }, "selected") : null,
-          line.code ? el("span", { class: "tag warn dk-unsaved", title: "Unsaved code: Send plays it, but it can't go in a scene until it's saved to the library" }, "unsaved") : null,
-          (line.brightness ?? 1) < 1 ? el("span", { class: "muted small" }, ` · ${Math.round(line.brightness * 100)}%`) : null),
-        miniCanvas({ plane: p.id, pattern: line.code ? null : line.pattern, code: line.code, params: line.params }, "plane-mini")),
-      el("button", {
-        class: "btn btn-small btn-ghost dk-x", type: "button", title: `Empty ${p.name}'s deck line (Send leaves this plane alone)`,
-        "aria-label": `Empty ${p.name}'s deck line`, onclick: () => unstage(t),
-      }, "×"))
-    : el("div", {
-        class: `dk empty${placeable ? " placeable" : ""}`,
-        role: placeable ? "button" : undefined, tabindex: placeable ? 0 : undefined,
-        title: placeable ? `Put ${S.sel.name} on ${p.name}` : "Select a plane pattern first",
-        "aria-label": placeable ? `Put ${S.sel.name} on ${p.name}` : undefined,
-        onclick: placeable ? () => placeOn(t) : undefined,
-        onkeydown: placeable ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); placeOn(t); } } : undefined,
-      },
-      el("span", { class: "dk-blank" }, "empty"),
-      placeable ? el("span", { class: "dk-hint" }, `put ${S.sel.name} here`) : null);
-
+  const isLiveSel = S.sel?.source === "live" && S.sel.target === t;
+  const armed = S.drive.live.has(t);
   const arrow = el("div", {
     class: `dk-arrow${pending ? " on" : ""}`,
     title: !line ? "Nothing on deck for this plane" : pending ? "Send changes this plane" : "Already playing",
     "aria-hidden": "true",
   }, pending ? "➜" : "→");
-
   const chans = Object.keys(p.coverage || {}).length;
-  const light = el("div", { class: `pe-chan${isSel && S.sel.source === "live" ? " sel" : ""}`, title: `plane ${p.id}` },
+  const light = el("div", { class: `pe-chan${isLiveSel ? " sel" : ""}${armed ? " armed" : ""}`, title: `plane ${p.id}` },
     el("span", { class: "pe-chan-text" },
       el("span", { class: "pe-chan-name" }, p.name,
-        isSel && S.sel.source === "live" ? el("span", { class: "tag sel-on" }, "selected") : null),
+        isLiveSel ? el("span", { class: "tag sel-on" }, "selected") : null),
       run ? playingTag(run, t) : el("span", { class: "idle" }, "no plane pattern"),
       miniCanvas({ plane: p.id, pattern: run?.pattern || null, code: run ? (run.pattern ? null : S.sentCode.get(run.id) ?? null) : null,
         params: run?.params }, "live-bar plane-mini")),
     el("span", { class: "meta" }, `${p.leds} LEDs · ${plural(chans, "strip")}${run && run.brightness < 1 ? ` · ${Math.round(run.brightness * 100)}%` : ""}`),
-    run ? el("button", {
-      class: "btn btn-small btn-ghost pe-stop", type: "button",
-      title: `Stop ${run.pattern || "editor code"} on ${p.name} (its LEDs go back to their strip patterns)`,
-      "aria-label": `Stop ${p.name}`,
-      onclick: () => stopPlane(run),
-    }, "×") : el("span", { class: "pe-stop-slot" }));
-
-  return el("div", { class: "dk-row plane-row", dataset: { target: t } }, slot, arrow, light);
+    el("span", { class: "pe-acts" },
+      liveDriveBtn([t], p.name),
+      el("span", { class: "pe-stop-slot" }),
+      run ? actBtn("square", `Stop ${run.pattern || "editor code"} on ${p.name} (its LEDs go back to their strip patterns)`, () => stopPlane(run), { cls: "pe-stop" })
+        : el("span", { class: "pe-stop-slot" })));
+  return el("div", { class: "dk-row plane-row", dataset: { target: t } },
+    deckSlot(t, { name: p.name, usable: true, plane: p.id }), arrow, light);
 }
 
 function stripRow(ch) {
@@ -1594,41 +2058,9 @@ function stripRow(ch) {
   const line = S.deck[t];
   const run = runOn(t);
   const pending = usable && line && !lineMatches(t, line);
-  const isSel = (S.sel?.source === "deck" || S.sel?.source === "live") && S.sel.target === t;
+  const isLiveSel = S.sel?.source === "live" && S.sel.target === t;
+  const armed = S.drive.live.has(t);
   const name = ch.name || ch.segment_name || `Ch ${ch.number}`;
-  // An empty slot is clickable only while something is selected; the selection stays after a place,
-  // so several empty slots can be filled in a row.
-  const placeable = !line && !!S.sel && usable;
-
-  const slot = line
-    ? el("div", {
-        class: `dk staged${isSel && S.sel.source === "deck" ? " sel" : ""}`, role: "button", tabindex: 0,
-        title: `${line.pattern} · click to select it`,
-        onclick: (e) => { if (!e.target.closest("button")) selectDeck(t); },
-        onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); selectDeck(t); } },
-      },
-      el("div", { class: "dk-main" },
-        el("span", { class: "dk-name" }, line.pattern,
-          el("span", { class: "muted small" }, ` · ${line.from || "on deck"}`),
-          isSel && S.sel.source === "deck" ? el("span", { class: "tag sel-on" }, "selected") : null,
-          line.code ? el("span", { class: "tag warn dk-unsaved", title: "Unsaved code: Send plays it, but it can't go in a scene until it's saved to the library" }, "unsaved") : null,
-          (line.brightness ?? 1) < 1 ? el("span", { class: "muted small" }, ` · ${Math.round(line.brightness * 100)}%`) : null,
-          ...coveringPlanes(t).map((c) => el("span", { class: "tag cover", title: coverText(c) }, `${c.name}: ${c.mapped} LEDs`))),
-        miniCanvas({ pattern: line.code ? null : line.pattern, code: line.code, params: line.params, count: ch.length, reversed: ch.reversed })),
-      el("button", {
-        class: "btn btn-small btn-ghost dk-x", type: "button", title: `Empty ${name}'s deck line (Send leaves this strip alone)`,
-        "aria-label": `Empty ${name}'s deck line`, onclick: () => unstage(t),
-      }, "×"))
-    : el("div", {
-        class: `dk empty${placeable ? " placeable" : ""}`,
-        role: placeable ? "button" : undefined, tabindex: placeable ? 0 : undefined,
-        title: !usable ? "This channel isn't on the board" : placeable ? `Put ${S.sel.name} on ${name}` : "Select a pattern first",
-        "aria-label": placeable ? `Put ${S.sel.name} on ${name}` : undefined,
-        onclick: placeable ? () => placeOn(t) : undefined,
-        onkeydown: placeable ? (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); placeOn(t); } } : undefined,
-      },
-      el("span", { class: "dk-blank" }, usable ? "empty" : ""),
-      placeable ? el("span", { class: "dk-hint" }, `put ${S.sel.name} here`) : null);
 
   const arrow = el("div", {
     class: `dk-arrow${pending ? " on" : ""}`,
@@ -1636,10 +2068,10 @@ function stripRow(ch) {
     "aria-hidden": "true",
   }, pending ? "➜" : "→");
 
-  const light = el("div", { class: `pe-chan${usable ? "" : " disabled"}${isSel && S.sel.source === "live" ? " sel" : ""}`, title: t },
+  const light = el("div", { class: `pe-chan${usable ? "" : " disabled"}${isLiveSel ? " sel" : ""}${armed ? " armed" : ""}`, title: t },
     el("span", { class: "pe-chan-text" },
-      el("span", { class: "pe-chan-name" }, name,
-        isSel && S.sel.source === "live" ? el("span", { class: "tag sel-on" }, "selected") : null),
+      el("span", { class: "pe-chan-name" }, offlineDot(t), name,
+        isLiveSel ? el("span", { class: "tag sel-on" }, "selected") : null),
       run ? playingTag(run, t) : el("span", { class: "idle" }, usable ? "off" : ""),
       S.superseded[t] ? el("span", { class: "idle", title: "A plane pattern plays on these LEDs of this strip; the strip pattern keeps the rest" },
         `plane pattern on ${S.superseded[t]} LEDs`) : null,
@@ -1648,14 +2080,42 @@ function stripRow(ch) {
       // a linked Govee white segment makes the channel RGBW too
       ? `${ch.length}px ${ch.rgbw || ch.linked ? "RGBW" : "RGB"}${ch.reversed ? " · rev" : ""}${ch.brightness < 1 ? ` · ${Math.round(ch.brightness * 100)}%` : ""}`
       : "not on board"),
-    run ? el("button", {
-      class: "btn btn-small btn-ghost pe-stop", type: "button",
-      title: `Stop ${run.pattern || "editor code"} on ${name} (it goes black)`,
-      "aria-label": `Stop ${name}`,
-      onclick: () => stopTargets([t]),
-    }, "×") : el("span", { class: "pe-stop-slot" }));
+    usable ? el("span", { class: "pe-acts" },
+      liveDriveBtn([t], name),
+      rowMenu(t, name),
+      run ? actBtn("square", `Stop ${run.pattern || "editor code"} on ${name} (it goes black; Undo brings it back)`, () => stopTargets([t]), { cls: "pe-stop" })
+        : el("span", { class: "pe-stop-slot" })) : null);
 
-  return el("div", { class: `dk-row${usable ? "" : " disabled"}`, dataset: { target: t } }, slot, arrow, light);
+  return el("div", { class: `dk-row${usable ? "" : " disabled"}`, dataset: { target: t } },
+    deckSlot(t, { name, usable, count: ch.length, reversed: ch.reversed }), arrow, light);
+}
+
+// The ⋮ menu on a strip's light: Identify (blink it so you can spot it).
+function rowMenu(t, name) {
+  const wrap = el("span", { class: "row-menu-wrap" });
+  const menu = el("span", { class: "row-menu", role: "menu", hidden: true },
+    el("button", {
+      type: "button", role: "menuitem", title: `Blink ${name} for a few seconds so you can spot it`,
+      onclick: (e) => { e.stopPropagation(); menu.hidden = true; identify(t, name); },
+    }, icon("lightbulb", { size: 14 }), "Identify"));
+  const btn = actBtn("more", `More for ${name}`, () => {
+    const open = menu.hidden;
+    for (const m of document.querySelectorAll(".row-menu")) m.hidden = true;
+    menu.hidden = !open;
+    btn.setAttribute("aria-expanded", String(open));
+  }, { cls: "menu-btn" });
+  btn.setAttribute("aria-haspopup", "menu");
+  wrap.append(btn, menu);
+  return wrap;
+}
+
+async function identify(target, name) {
+  try {
+    await api("POST", "/identify", { target });
+    banner(`Blinking ${name}…`, "ok", 3000);
+  } catch (e) {
+    banner(`Identify failed: ${e.message}`, "err");
+  }
 }
 
 // "▶ pattern · scene" on a playing strip; click it to select the live run.
@@ -1691,7 +2151,7 @@ function updateSendButton() {
   const n = pendingTargets().length;
   const btn = $("send-btn");
   btn.disabled = !S.online || !n;
-  btn.textContent = n ? `Send ${n} ▶` : "Send ▶";
+  btn.querySelector(".lbl").textContent = n ? `Send ${n}` : "Send";
   const scene = S.deckScene && !deckModified() ? S.deckScene : null;
   btn.title = !Object.values(S.deck).some(Boolean) ? "Nothing on deck"
     : !n ? "Everything on deck is already playing"
@@ -1758,34 +2218,48 @@ async function send() {
   saveDeck();
 }
 
-// Stop just these channels (they go black); other channels of the same run keep playing.
+// Stop just these channels (they go black); other channels of the same run keep playing. Undo re-posts them.
 async function stopTargets(targets) {
+  const snap = snapshotRuns(targets);
   try {
     await api("POST", "/stop", { targets });
   } catch (e) {
     banner(`Could not stop: ${e.message}`, "err");
+    return;
   }
+  for (const t of targets) S.drive.live.delete(t);
   await refreshLive();
+  toast(`Stopped ${targets.map(chName).join(", ")}.`, () => restoreRuns(snap));
 }
 
 // Stop a plane's plane run: its LEDs go back to whatever their strips play.
 async function stopPlane(run) {
+  const snap = { strips: [], scenes: [], planes: [{ plane: run.plane, pattern: run.pattern || null,
+    code: run.pattern ? null : S.sentCode.get(run.id) ?? null, params: run.params || {}, brightness: run.brightness ?? 1 }] };
   try {
     await api("DELETE", `/runs/${encodeURIComponent(run.id)}`);
   } catch (e) {
     banner(`Could not stop: ${e.message}`, "err");
+    return;
   }
+  S.drive.live.delete(PLANE_PREFIX + run.plane);
   await refreshLive();
+  toast(`Stopped ${planeName(run.plane)}.`, () => restoreRuns(snap));
 }
 
 async function stopAll() {
-  if (!confirm("Stop everything? Every channel, inside and outside, goes black.")) return;
+  if (!confirm("Stop everything? Every channel, inside and outside, goes black. (Undo brings it back for a few seconds.)")) return;
+  const snap = snapshotRuns();
   try {
     await api("POST", "/blackout");
   } catch (e) {
     banner(`Could not stop: ${e.message}`, "err");
+    return;
   }
+  S.drive.live.clear();
+  S.drive.runs.clear();
   await refreshLive();
+  toast("Stopped everything.", () => restoreRuns(snap));
 }
 
 // ---------- editor modal ----------
@@ -1883,6 +2357,81 @@ async function loadExamples() {
 
 // ---------- boot ----------
 
+// Icons on the page's buttons, the params toggle, library search, live drive buttons, the sticky offsets and the
+// phone's mini Selected bar.
+function initChrome() {
+  iconize($("open-editor-btn"), "pencil");
+  iconize($("ask-ai-btn"), "sparkles");
+  iconize($("new-btn"), "plus");
+  iconize($("save-lib-btn"), "save");
+  iconize($("save-btn"), "save");
+  iconize($("delete-btn"), "trash");
+  iconize($("sel-clear-btn"), "x", { only: true, label: "Deselect" });
+  iconize($("wiz-send"), "sparkles");
+  iconize($("params-reset"), "reset", { only: true, label: "Reset params and brightness" });
+  iconize($("scene-save-btn"), "save");
+  iconize($("scene-saveas-btn"), "save-plus");
+  iconize($("deck-clear-btn"), "brush", { only: true, label: "Clear the whole deck" });
+  iconize($("scene-delete-btn"), "trash", { only: true, label: "Delete this scene" });
+  iconize($("stop-all-btn"), "square");
+  iconize($("send-btn"), "play");
+  iconize($("drive-all-btn"), "zap", { only: true, label: "Live drive every light" });
+  iconize($("selbar-drive"), "zap", { only: true, label: "Live drive every light" });
+  iconize($("params-toggle"), "chevron-right", { size: 14 });
+  for (const id of ["drive-all-btn", "selbar-drive"]) {
+    $(id).addEventListener("click", () => toggleLiveDrive(allDriveKeys(), "every light"));
+  }
+  updateDriveButtons();
+
+  try {
+    S.paramsOpen = localStorage.getItem(PARAMS_OPEN_KEY) === "1";
+    S.zonesOpen = JSON.parse(localStorage.getItem(ZONES_OPEN_KEY) || "{}") || {};
+  } catch { /* storage unavailable */ }
+  setParamsOpen(S.paramsOpen);
+  $("params-toggle").addEventListener("click", () => setParamsOpen(!S.paramsOpen));
+  $("params-chips").addEventListener("click", () => setParamsOpen(true));
+
+  $("library-search").addEventListener("input", (e) => {
+    S.libSearch = e.target.value.trim().toLowerCase();
+    renderLibrary();
+  });
+  $("library-search").addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && e.target.value) { e.stopPropagation(); e.target.value = ""; S.libSearch = ""; renderLibrary(); }
+    if (e.key === "Enter") $("library-list").querySelector(".pe-item")?.click();
+  });
+
+  // Row menus close on any outside click.
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".row-menu-wrap")) for (const m of document.querySelectorAll(".row-menu")) m.hidden = true;
+  });
+
+  // Sticky offsets: the board's headers and Send pin just under the Selected card (desktop) or the mini bar (phone).
+  const selp = $("selp");
+  const narrow = window.matchMedia("(max-width: 900px)");
+  const setOffsets = () => {
+    const top = narrow.matches ? (!$("selbar").hidden ? $("selbar").offsetHeight : 0) : selp.offsetHeight;
+    document.documentElement.style.setProperty("--stick-top", `${top}px`);
+  };
+  new ResizeObserver(setOffsets).observe(selp);
+  // Row 1 is as tall as the taller board header (they wrap on phones).
+  const heads = [...document.querySelectorAll(".head-rail .board-head")];
+  const fitHeadSpace = () => {
+    document.querySelector(".bh-space").style.height = `${Math.max(...heads.map((h) => h.offsetHeight)) + 4}px`;
+  };
+  const ro = new ResizeObserver(fitHeadSpace);
+  for (const h of heads) ro.observe(h);
+  narrow.addEventListener("change", setOffsets);
+  // Phone: once the Selected card scrolls away, a one-line bar (name, preview, ⚡, back) sticks to the top.
+  new IntersectionObserver(([entry]) => {
+    const show = narrow.matches && !entry.isIntersecting && entry.boundingClientRect.bottom < 0 && !!S.sel;
+    $("selbar").hidden = !show;
+    if (show) $("selbar-name").textContent = S.sel.name;
+    setOffsets();
+  }, { threshold: 0 }).observe(selp);
+  $("selbar-open").addEventListener("click", () => selp.scrollIntoView({ behavior: "smooth", block: "start" }));
+  setOffsets();
+}
+
 async function bootstrap() {
   editor = CodeMirror($("editor"), {
     value: "",
@@ -1964,6 +2513,7 @@ async function bootstrap() {
   $("scene-saveas-btn").addEventListener("click", saveSceneAs);
   $("scene-delete-btn").addEventListener("click", deleteScene);
   $("deck-clear-btn").addEventListener("click", clearDeck);
+  initChrome();
   initOutputSwitch(api, (msg) => banner(msg, "err"));
   $("preview-play").addEventListener("click", togglePlay);
   $("library-select").addEventListener("change", async (e) => {

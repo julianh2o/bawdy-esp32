@@ -213,6 +213,42 @@ input[type="number"] { width: 90px; }
   padding: 16px 16px;
 }
 
+/* Controllers + Zones side panel: zones on the right on desktop, above the controllers on phones. */
+.config-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 760px) minmax(360px, 420px);
+  grid-template-areas: "controllers zones";
+  justify-content: center;
+  gap: 16px;
+  padding: 16px;
+  align-items: start;
+}
+.config-grid .controllers-col { grid-area: controllers; min-width: 0; }
+.config-grid .zones-panel { grid-area: zones; padding: 12px; position: sticky; top: 12px; }
+@media (max-width: 900px) {
+  .config-grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "zones" "controllers"; }
+  .config-grid .zones-panel { position: static; }
+}
+.zones-list { gap: 6px; }
+.zone-row { display: grid; grid-template-columns: auto minmax(90px, 1fr) 1.8em auto auto auto 58px; align-items: center; gap: 4px 6px;
+  padding: 4px 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.zone-row.dragging { opacity: 0.5; }
+.zone-row.drop { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.zone-grip { cursor: grab; color: var(--muted); font-size: 12px; letter-spacing: -2px; user-select: none; }
+.zone-name { min-width: 0; width: 100%; }
+.zone-count { text-align: right; }
+.zone-lock { font-size: 11px; white-space: nowrap; text-align: center; }
+.zone-row .btn-danger { justify-self: end; }
+@media (max-width: 480px) {
+  .zone-row { grid-template-columns: auto minmax(0, 1fr) 1.6em auto auto auto; }
+  .zone-row > :last-child { grid-column: 2 / -1; justify-self: start; }
+}
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; flex: none; }
+.seg-btn { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 11px; padding: 3px 6px; cursor: pointer; }
+.seg-btn.on { background: var(--accent); color: var(--accent-text); }
+.seg-btn:disabled { cursor: default; }
+.seg-btn:disabled:not(.on) { opacity: 0.4; }
+
 .column { min-width: 0; }
 .column-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .column-sub { margin: 2px 0 12px; font-size: 12px; }
