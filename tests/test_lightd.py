@@ -13,7 +13,7 @@ from pathlib import Path
 from wled import FakeTransport, WledController
 
 from lightd import ApiServer, Lightd
-from lightd.config import ConfigError, ControllerStore, validate_controllers
+from lightd.config import ConfigError, ControllerStore, validate_controllers, validate_zones
 from lightd.loop import RenderLoop
 from lightd.lua import Pattern, PatternError
 from lightd.patterns import LibraryError, PatternLibrary
@@ -46,6 +46,47 @@ class TestConfig(unittest.TestCase):
         ):
             with self.assertRaises(ConfigError):
                 validate_controllers(bad)
+
+    def test_zone_list(self):
+        zones = validate_zones([{"id": "kitchen", "name": " Kitchen ", "area": "inside"},
+                                {"id": "outside", "name": "Yard", "area": "inside"}])  # built-in area is fixed
+        self.assertEqual(zones, [{"id": "kitchen", "name": "Kitchen", "area": "inside"},
+                                 {"id": "outside", "name": "Yard", "area": "outside"},
+                                 {"id": "inside", "name": "Inside", "area": "inside"}])  # missing built-in added
+        self.assertEqual([z["id"] for z in validate_zones(None)], ["inside", "outside"])
+        for bad in ([{"id": "Bad Id"}], [{"id": "a"}, {"id": "a"}], [{"id": "a", "area": "roof"}],
+                    [{"id": "a", "name": "x" * 41}], "kitchen", [{"name": "no id"}]):
+            with self.assertRaises(ConfigError):
+                validate_zones(bad)
+
+    def test_channel_zone_must_be_known(self):
+        zones = validate_zones([{"id": "kitchen", "name": "Kitchen"}])
+        out = validate_controllers({"a": {"ip": "10.0.0.1", "channels": [{"zone": "kitchen"}]}}, zones)
+        self.assertEqual(out["a"]["channels"][0]["zone"], "kitchen")
+        with self.assertRaisesRegex(ConfigError, "known zone"):
+            validate_controllers({"a": {"ip": "10.0.0.1", "channels": [{"zone": "garage"}]}}, zones)
+        with self.assertRaises(ConfigError):  # custom zone without a zone list
+            validate_controllers({"a": {"ip": "10.0.0.1", "channels": [{"zone": "kitchen"}]}})
+
+    def test_store_keeps_zones_next_to_controllers(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "controllers.json"
+            path.write_text(json.dumps({"a": {"ip": "10.0.0.1"}}))
+            store = ControllerStore(path)
+            store.save({"a": {"ip": "10.0.0.1"}})
+            self.assertEqual(list(json.loads(path.read_text())), ["a"])  # no custom zones: flat form kept
+            store.save({"a": {"ip": "10.0.0.1", "channels": [{"zone": "pool"}]}},
+                       [{"id": "pool", "name": "Pool", "area": "outside"}])
+            doc = json.loads(path.read_text())
+            self.assertEqual(sorted(doc), ["controllers", "zones"])
+            controllers, zones = store.load_all()
+            self.assertEqual([z["id"] for z in zones], ["pool", "inside", "outside"])
+            store.save({"a": {"ip": "10.0.0.2", "channels": [{"zone": "pool"}]}})  # zones=None keeps the list
+            self.assertEqual(store.load()["a"]["ip"], "10.0.0.2")
+            self.assertEqual(store.load_zones()[0]["id"], "pool")
+            # A flat file that carries a zones list next to the controllers reads too.
+            path.write_text(json.dumps({"a": {"ip": "10.0.0.1", "channels": [{"zone": "k"}]}, "zones": [{"id": "k"}]}))
+            self.assertEqual(list(store.load()), ["a"])
 
 
 
@@ -550,6 +591,31 @@ class TestScenes(RunsTest):
         saved = scenes.save("whole_prop", mixed, zone="both")
         self.assertEqual(saved["zone"], "both")
 
+    def test_custom_zone_counts_by_area(self):
+        path = self.dir / "controllers.json"
+        path.write_text(json.dumps({
+            "controllers": {
+                "in_ctrl": {"ip": "10.0.0.10", "channels": [{"name": "Kitchen", "zone": "kitchen"}]},
+                "out_ctrl": {"ip": "10.0.0.11", "channels": [{"name": "Pool", "zone": "pool"}]},
+            },
+            "zones": [{"id": "kitchen", "name": "Kitchen", "area": "inside"},
+                      {"id": "pool", "name": "Pool", "area": "outside"}],
+        }))
+        factory = lambda ip, port, transport: WledController(ip, port=port, transport=transport, http=FakeHttp(cfg=RGB_CFG))
+        reg = Registry(ControllerStore(path), transport=self.tx, controller_factory=factory)
+        reg.load()
+        entry = reg.get("out_ctrl")
+        self.assertEqual((entry.zone(0), entry.area(0), entry.zone_info(0)["name"]), ("pool", "outside", "Pool"))
+        self.assertEqual([z["id"] for z in reg.zones()], ["kitchen", "pool", "inside", "outside"])
+        scenes = SceneStore(self.dir / "scenes.json", self.lib, reg)
+        mixed = [{"targets": ["in_ctrl/1"], "pattern": "white"}, {"targets": ["out_ctrl/1"], "pattern": "rainbow"}]
+        with self.assertRaisesRegex(SceneError, "mixes inside .* and outside"):
+            scenes.save("mixed", mixed)
+        with self.assertRaisesRegex(SceneError, "marked 'inside'"):
+            scenes.save("bad_in", mixed[1:], zone="inside")
+        self.assertEqual(scenes.save("ok", mixed, zone="both")["zone"], "both")
+        self.assertIsNone(scenes.save("kitchen_only", mixed[:1]).get("zone"))
+
     def test_bundled_scenes_respect_zone_isolation(self):
         from wled_sequencer.dashboard import load_config
         cfg = load_config()
@@ -779,6 +845,28 @@ class TestApi(RunsTest):
         status, res = self.call("POST", "/api/config/reload")
         self.assertEqual(list(res["controllers"]), ["z"])
         self.assertEqual([e.id for e in self.registry.entries()], ["z"])
+
+    def test_config_zones(self):
+        status, res = self.call("GET", "/api/config")
+        self.assertEqual([z["id"] for z in res["zones"]], ["inside", "outside"])
+        zones = [{"id": "inside", "name": "House"}, {"id": "kitchen", "name": "Kitchen", "area": "inside"},
+                 {"id": "outside", "name": "Outside"}]
+        new = {"a": {"ip": "10.0.0.1", "channels": [{"name": "Truss", "zone": "kitchen"}]}}
+        status, res = self.call("PUT", "/api/config", {"controllers": new, "zones": zones})
+        self.assertEqual(status, 200, res)
+        self.assertEqual([z["name"] for z in res["zones"]], ["House", "Kitchen", "Outside"])
+        status, res = self.call("GET", "/api/controllers")
+        self.assertEqual([z["id"] for z in res["zones"]], ["inside", "kitchen", "outside"])
+        ch = res["controllers"][0]["channels"][0]
+        self.assertEqual((ch["zone"], ch["zone_name"], ch["area"]), ("kitchen", "Kitchen", "inside"))
+        self.assertEqual(res["controllers"][0]["channels"][1]["zone_name"], "House")  # no zone = built-in inside
+        # Unknown zone: rejected, nothing applied.
+        bad = {"a": {"ip": "10.0.0.1", "channels": [{"zone": "garage"}]}}
+        status, res = self.call("PUT", "/api/config", {"controllers": bad})
+        self.assertEqual(status, 400)
+        self.assertIn("known zone", res["message"])
+        self.assertEqual(self.registry.get("a").zone(0), "kitchen")
+        self.assertEqual(self.call("PUT", "/api/config", {"controllers": new, "zones": [{"id": "Nope!"}]})[0], 400)
 
     def test_config_reports_unreadable_file(self):
         self.registry.store.path.write_text("{nope")

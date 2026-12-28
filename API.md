@@ -65,9 +65,29 @@ curl -X POST $API/controllers/govee_01/segments/restore -d '{"boot_preset": true
                                                                  # put them back (+ save as WLED boot preset)
 ```
 
-Scenes may not mix `inside` and `outside` targets (channel `zone` in controllers.json) unless saved with
-`"zone": "both"`. Boards whose segments no longer match their snapshot show `"warnings": ["segments reset"]` in
+Scenes may not mix `inside` and `outside` targets unless saved with `"zone": "both"`. A channel's `zone` (in
+controllers.json) is a zone id; each zone has an `area` (`inside` or `outside`), and the area is what this check
+uses, so custom zones keep the rule. Boards whose segments no longer match their snapshot show `"warnings": ["segments reset"]` in
 `GET /controllers`; snapshots live in `SEGMENTS_DIR` (`/config/segments/<controller>.json`).
+
+### Zones
+
+controllers.json can carry a zone list next to the controllers, in display order (the Lights page groups strips by
+it; edit it on `/config`):
+
+```json
+{"controllers": {"wled_01": {"ip": "...", "channels": [{"name": "West", "zone": "kitchen"}]}},
+ "zones": [{"id": "inside", "name": "Inside", "area": "inside"},
+           {"id": "kitchen", "name": "Kitchen", "area": "inside"},
+           {"id": "outside", "name": "Outside", "area": "outside"}]}
+```
+
+- `inside` and `outside` are built in: always present (added if missing), renamable, never deletable, area fixed.
+- Zone ids: lowercase letters, digits, `_`, `-` (max 32); names up to 40 characters; at most 32 zones.
+- A channel's `zone` must be a known zone id (a `PUT /config` with an unknown one is a 400); no zone = `inside`.
+- `GET /config` returns `zones`; `PUT /config {"controllers": ..., "zones": [...]}` replaces both (leave `zones` out
+  to keep the stored list). `GET /controllers` returns `zones` too, and each channel gains `zone_name` and `area`.
+- Scene `zone` values stay `inside` / `outside` / `both`.
 
 Errors come back as a non-2xx status with `{"status": "error", "message": "...", "line": n}`. `line` is only
 there for Lua errors.

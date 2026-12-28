@@ -5,7 +5,13 @@ Format::
     {"wled_01": {"ip": "10.10.1.111", "port": 4048, "name": "WLED", "mac": "...", "host": "...",
                  "channels": [{"name": "Front truss"}, {"name": "Back wall", "reversed": true}]}}
 
-Extra keys are kept. Channel lengths are not stored; they come from the board.
+or, with a zone list (display order; ``inside``/``outside`` are built in, renamable, not deletable)::
+
+    {"controllers": {...}, "zones": [{"id": "inside", "name": "Inside", "area": "inside"},
+                                     {"id": "kitchen", "name": "Kitchen", "area": "inside"}, ...]}
+
+A channel's ``zone`` must be a known zone id (missing = ``inside``). A zone's ``area`` (inside|outside) is what scene
+isolation checks. Extra keys are kept. Channel lengths are not stored; they come from the board.
 """
 
 from __future__ import annotations
@@ -18,9 +24,15 @@ from typing import Any
 
 DEFAULT_DDP_PORT = 4048
 MAX_CHANNELS = 32
-ZONES = {"inside", "outside"}
+MAX_ZONES = 32
+AREAS = ("inside", "outside")
+# Built-in zones: always present, renamable, never deletable; their area is fixed.
+BUILTIN_ZONES = ({"id": "inside", "name": "Inside", "area": "inside"},
+                 {"id": "outside", "name": "Outside", "area": "outside"})
+ZONES = {z["id"] for z in BUILTIN_ZONES}  # kept for callers that only know the built-ins
 
 ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+ZONE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 
 
@@ -28,10 +40,58 @@ class ConfigError(ValueError):
     pass
 
 
-def validate_controllers(controllers: Any) -> dict[str, dict[str, Any]]:
-    """Validate and normalize ``{id: {ip, port, channels, ...}}``. Accepts a ``{"controllers": {...}}`` wrapper."""
-    if isinstance(controllers, dict) and isinstance(controllers.get("controllers"), dict):
-        controllers = controllers["controllers"]
+def default_zones() -> list[dict[str, str]]:
+    return [dict(z) for z in BUILTIN_ZONES]
+
+
+def validate_zones(zones: Any) -> list[dict[str, str]]:
+    """Validate the zone list ``[{id, name, area}, ...]`` (display order). Built-ins are added when missing and keep
+    their area; ``None`` means just the built-ins."""
+    if zones is None:
+        return default_zones()
+    if not isinstance(zones, list) or len(zones) > MAX_ZONES:
+        raise ConfigError(f"'zones' must be a list of at most {MAX_ZONES}")
+    builtin = {z["id"]: z for z in BUILTIN_ZONES}
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for i, z in enumerate(zones):
+        if not isinstance(z, dict):
+            raise ConfigError(f"Zone {i + 1} must be an object")
+        zid = z.get("id")
+        if not isinstance(zid, str) or not ZONE_ID_RE.match(zid):
+            raise ConfigError(f"Zone {i + 1} needs an 'id' of lowercase letters, digits, '_' or '-' (max 32)")
+        if zid in seen:
+            raise ConfigError(f"Zone '{zid}' is listed twice")
+        seen.add(zid)
+        name = z.get("name")
+        if name is None or (isinstance(name, str) and not name.strip()):
+            name = builtin[zid]["name"] if zid in builtin else zid
+        if not isinstance(name, str) or len(name.strip()) > 40:
+            raise ConfigError(f"Zone '{zid}' name must be text of at most 40 characters")
+        area = builtin[zid]["area"] if zid in builtin else z.get("area", "inside")
+        if area not in AREAS:
+            raise ConfigError(f"Zone '{zid}' area must be 'inside' or 'outside'")
+        out.append({"id": zid, "name": name.strip(), "area": area})
+    for b in BUILTIN_ZONES:
+        if b["id"] not in seen:
+            out.append(dict(b))
+    return out
+
+
+def split_config(doc: Any) -> tuple[Any, Any]:
+    """``(controllers, zones)`` from a controllers.json document (flat ``{id: ...}`` or ``{"controllers", "zones"}``)."""
+    if isinstance(doc, dict) and isinstance(doc.get("controllers"), dict):
+        return doc["controllers"], doc.get("zones")
+    if isinstance(doc, dict) and isinstance(doc.get("zones"), list):
+        return {k: v for k, v in doc.items() if k != "zones"}, doc["zones"]
+    return doc, None
+
+
+def validate_controllers(controllers: Any, zones: Any = None) -> dict[str, dict[str, Any]]:
+    """Validate and normalize ``{id: {ip, port, channels, ...}}``. Accepts a ``{"controllers": {...}}`` wrapper.
+    Channel zones must be ids from ``zones`` (validated zone list; default: the built-ins)."""
+    controllers, _ = split_config(controllers)
+    zone_ids = {z["id"] for z in (zones if zones is not None else BUILTIN_ZONES)}
     if not isinstance(controllers, dict):
         raise ConfigError("controllers must be an object mapping controller id to {ip, port}")
     out: dict[str, dict[str, Any]] = {}
@@ -57,11 +117,11 @@ def validate_controllers(controllers: Any) -> dict[str, dict[str, Any]]:
         seen[(ip, port)] = cid
         out[cid] = {**entry, "ip": ip, "port": port}
         if "channels" in entry:
-            out[cid]["channels"] = _validate_channels(cid, entry["channels"])
+            out[cid]["channels"] = _validate_channels(cid, entry["channels"], zone_ids)
     return out
 
 
-def _validate_channels(cid: str, channels: Any) -> list[dict[str, Any]]:
+def _validate_channels(cid: str, channels: Any, zone_ids: set[str] = ZONES) -> list[dict[str, Any]]:
     if not isinstance(channels, list) or len(channels) > MAX_CHANNELS:
         raise ConfigError(f"Controller '{cid}' channels must be a list of at most {MAX_CHANNELS}")
     out = []
@@ -73,8 +133,9 @@ def _validate_channels(cid: str, channels: Any) -> list[dict[str, Any]]:
             raise ConfigError(f"Controller '{cid}' channel {i + 1} name must be text of at most 64 characters")
         if "reversed" in ch and not isinstance(ch["reversed"], bool):
             raise ConfigError(f"Controller '{cid}' channel {i + 1} 'reversed' must be true or false")
-        if "zone" in ch and ch["zone"] not in ZONES:
-            raise ConfigError(f"Controller '{cid}' channel {i + 1} 'zone' must be 'inside' or 'outside'")
+        if "zone" in ch and ch["zone"] not in zone_ids:
+            raise ConfigError(
+                f"Controller '{cid}' channel {i + 1} 'zone' must be a known zone ({', '.join(sorted(zone_ids))})")
         out.append({**ch, "name": name.strip()})
     return out
 
@@ -126,19 +187,42 @@ class ControllerStore:
         self.path = Path(path)
 
     def load(self) -> dict[str, dict[str, Any]]:
+        return self.load_all()[0]
+
+    def load_zones(self) -> list[dict[str, str]]:
+        return self.load_all()[1]
+
+    def load_all(self) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
+        """``(controllers, zones)`` from disk, validated."""
         try:
-            return validate_controllers(read_json_object(self.path))
+            controllers, zones = split_config(read_json_object(self.path))
         except json.JSONDecodeError as e:
             raise ConfigError(f"{self.path} is not valid JSON: {e}")
+        zones = validate_zones(zones)
+        return validate_controllers(controllers, zones), zones
 
-    def save(self, controllers: Any) -> dict[str, dict[str, Any]]:
-        data = validate_controllers(controllers)
-        # Preserve a {"controllers": {...}} wrapper if the file uses one.
+    def save(self, controllers: Any, zones: Any = None) -> dict[str, dict[str, Any]]:
+        """Validate and write. ``zones=None`` keeps the stored zone list."""
         try:
             existing = read_json_object(self.path)
         except (ConfigError, json.JSONDecodeError):
             existing = {}
-        doc: Any = {**existing, "controllers": data} if isinstance(existing.get("controllers"), dict) else data
+        stored_zones = split_config(existing)[1]
+        if zones is None:
+            try:
+                zones = validate_zones(stored_zones)
+            except ConfigError:
+                zones = default_zones()
+        else:
+            zones = validate_zones(zones)
+        data = validate_controllers(controllers, zones)
+        # Keep the file's shape: a {"controllers": {...}} wrapper if it uses one, or as soon as there are custom
+        # zones (or a stored list) to keep next to the controllers; otherwise the flat {id: ...} form.
+        if isinstance(existing.get("controllers"), dict) or stored_zones is not None or zones != default_zones():
+            doc: Any = {**(existing if isinstance(existing.get("controllers"), dict) else {}),
+                        "controllers": data, "zones": zones}
+        else:
+            doc = data
         write_json_atomic(self.path, doc)
         return data
 

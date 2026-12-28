@@ -9,28 +9,49 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <meta name="theme-color" content="#202145">
-  <link rel="stylesheet" href="/css/config.css">
+  <link rel="stylesheet" href="/css/config.css?v=2">
+  <link rel="stylesheet" href="/css/nav.css?v=1">
 </head>
-<body>
-  <header class="topbar">
-    <div class="topbar-title">
-      <a href="/interface" class="back-link" title="Back to patterns">← Patterns</a>
-      <h1>Lighting setup</h1>
-      <span id="daemon-status" class="pill">lightd…</span>
-    </div>
+<body class="config-page">
+  <!-- The shared page pills (nav.css), like Controls / Lights / Planes / Wand. Setup isn't one of the pills (it's
+       reachable by URL only), so it shows as the current page at the end of the row without a link. -->
+  <header class="topbar with-pills">
+    <h1 class="vh">Lighting setup</h1>
+    <nav class="pagenav" aria-label="Pages">
+      <a class="pg" href="/">Controls</a>
+      <a class="pg" href="/interface">Lights</a>
+      <a class="pg" href="/planes">Planes</a>
+      <a class="pg" href="/wand">Wand</a>
+      <span class="pg" aria-current="page">Setup</span>
+    </nav>
+    <script>
+      // keep the Setup pill in view on phones (the pill row scrolls sideways); again after fonts/layout settle
+      const showCurrent = () => document.querySelector('.pagenav [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      showCurrent();
+      window.addEventListener('load', showCurrent);
+    </script>
     <div class="topbar-actions">
-      <a href="/planes" class="back-link" title="2D LED maps: lay LEDs out over a photo and try 2D shaders">Planes</a>
       <a href="/logs" class="back-link" title="lightd's recent log">Logs</a>
-      <span id="dirty-indicator" class="muted"></span>
-      <button id="revert-btn" class="btn">Revert</button>
-      <button id="save-btn" class="btn btn-primary">Save &amp; apply</button>
+      <span id="dirty-indicator" class="muted small"></span>
+      <span id="daemon-status" class="pill">lightd…</span>
+      <button id="revert-btn" class="btn btn-small">Revert</button>
+      <button id="save-btn" class="btn btn-small btn-primary">Save<span class="save-long"> &amp; apply</span></button>
     </div>
   </header>
 
   <div id="banner" class="banner" hidden></div>
 
-  <main class="single">
-    <section aria-labelledby="controllers-heading">
+  <main class="config-grid">
+    <aside class="zones-panel card" aria-labelledby="zones-heading">
+      <div class="column-head">
+        <h2 id="zones-heading">Zones</h2>
+        <span class="spacer"></span>
+        <button id="add-zone-btn" class="btn btn-small" title="Add a zone">+ Zone</button>
+      </div>
+      <p class="column-sub muted">Group strips on the Lights page. Each zone is inside or outside; scenes may not mix the two. Drag or ↑↓ to reorder.</p>
+      <div id="zones-list" class="stack zones-list"></div>
+    </aside>
+    <section class="controllers-col" aria-labelledby="controllers-heading">
       <div class="column-head">
         <h2 id="controllers-heading">Controllers</h2>
         <span class="spacer"></span>
@@ -79,6 +100,6 @@
     </form>
   </dialog>
 
-  <script type="module" src="/js/config.js"></script>
+  <script type="module" src="/js/config.js?v=2"></script>
 </body>
 </html>

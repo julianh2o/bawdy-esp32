@@ -15,10 +15,13 @@ const IDENTIFY_SECONDS = 6;
 const ID_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 const S = {
-  meta: null, // last GET /api/config: {path, writable, error, controllers}
+  meta: null, // last GET /api/config: {path, writable, error, controllers, zones}
   original: {}, // controllers as loaded, for Revert
+  originalZones: null, // zone list as loaded
   controllers: [], // [{key, id, ip, port, channels: [{name, ...}], extra}]
+  zones: [], // draft zone list [{key, id, name, area}], display order
   saved: "",
+  savedZones: "",
   live: [], // GET /api/controllers: what lightd knows about each saved controller's board
   discovery: { boards: [] },
   open: new Set(), // controller keys whose channels are expanded
@@ -138,7 +141,122 @@ function controllersToFile() {
   return out;
 }
 
-const isDirty = () => canonical(controllersToFile()) !== S.saved;
+const isDirty = () => canonical(controllersToFile()) !== S.saved || canonical(zonesToFile()) !== S.savedZones;
+
+// ---------- zones ----------
+
+const BUILTIN_ZONES = ["inside", "outside"];
+const ZONE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function zonesFromFile(zones) {
+  const list = (zones && zones.length ? zones : [
+    { id: "inside", name: "Inside", area: "inside" }, { id: "outside", name: "Outside", area: "outside" },
+  ]).map((z) => ({ key: nextKey++, id: z.id, name: z.name || z.id, area: z.area || "inside" }));
+  for (const id of BUILTIN_ZONES) {
+    if (!list.some((z) => z.id === id)) list.push({ key: nextKey++, id, name: id === "inside" ? "Inside" : "Outside", area: id });
+  }
+  return list;
+}
+
+function zonesToFile() {
+  return S.zones.map((z) => ({ id: z.id, name: z.name.trim() || z.id, area: BUILTIN_ZONES.includes(z.id) ? z.id : z.area }));
+}
+
+// Channels (draft) that sit in a zone, as "controller/n Name" labels. Channels with no zone are Inside.
+function channelsInZone(zid) {
+  const out = [];
+  for (const c of S.controllers) {
+    c.channels.forEach((ch, i) => {
+      if ((ch.zone || "inside") === zid) out.push(`${c.id.trim()}/${i + 1}${ch.name.trim() ? ` ${ch.name.trim()}` : ""}`);
+    });
+  }
+  return out;
+}
+
+function zoneIdFor(name) {
+  const base = (name || "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[-_]+|[-_]+$/g, "").slice(0, 28) || "zone";
+  const taken = new Set(S.zones.map((z) => z.id));
+  if (!taken.has(base) && ZONE_ID_RE.test(base)) return base;
+  for (let i = 2; i < 1000; i++) if (!taken.has(`${base}-${i}`)) return `${base}-${i}`;
+  return `${base}-${Date.now() % 1000}`;
+}
+
+function addZone() {
+  const name = (prompt("New zone name (e.g. Kitchen):") || "").trim().slice(0, 40);
+  if (!name) return;
+  S.zones.push({ key: nextKey++, id: zoneIdFor(name), name, area: "inside" });
+  renderAll();
+}
+
+function deleteZone(z) {
+  const members = channelsInZone(z.id);
+  const msg = members.length
+    ? `Delete zone "${z.name}"? Its ${plural(members.length, "strip")} move to Inside:\n\n${members.join("\n")}`
+    : `Delete zone "${z.name}"?`;
+  if (!confirm(msg)) return;
+  for (const c of S.controllers) for (const ch of c.channels) if (ch.zone === z.id) delete ch.zone;
+  S.zones = S.zones.filter((x) => x !== z);
+  renderAll();
+}
+
+function moveZone(z, delta) {
+  const i = S.zones.indexOf(z);
+  const j = i + delta;
+  if (i < 0 || j < 0 || j >= S.zones.length) return;
+  [S.zones[i], S.zones[j]] = [S.zones[j], S.zones[i]];
+  renderAll();
+}
+
+let dragZone = null;
+
+function renderZones() {
+  const list = $("zones-list");
+  if (!list) return;
+  if (list.contains(document.activeElement) && document.activeElement.matches("input[type=text]")) return;
+  list.replaceChildren(...S.zones.map((z, i) => {
+    const builtin = BUILTIN_ZONES.includes(z.id);
+    const count = channelsInZone(z.id).length;
+    const area = el("div", { class: "seg", role: "group", "aria-label": `${z.name} area` },
+      ...["inside", "outside"].map((a) => el("button", {
+        type: "button",
+        class: `seg-btn${(builtin ? z.id : z.area) === a ? " on" : ""}`,
+        disabled: builtin,
+        title: builtin ? "Built-in zone: its area is fixed" : `Counts as ${a} for scenes (scenes may not mix inside and outside)`,
+        "aria-pressed": String((builtin ? z.id : z.area) === a),
+        onclick: () => { z.area = a; renderAll(); },
+      }, a)));
+    const row = el("div", {
+      class: "zone-row", draggable: "true",
+      ondragstart: (e) => { dragZone = z; e.dataTransfer.effectAllowed = "move"; row.classList.add("dragging"); },
+      ondragend: () => { dragZone = null; row.classList.remove("dragging"); },
+      ondragover: (e) => { if (dragZone && dragZone !== z) { e.preventDefault(); row.classList.add("drop"); } },
+      ondragleave: () => row.classList.remove("drop"),
+      ondrop: (e) => {
+        e.preventDefault();
+        row.classList.remove("drop");
+        if (!dragZone || dragZone === z) return;
+        S.zones = S.zones.filter((x) => x !== dragZone);
+        S.zones.splice(S.zones.indexOf(z), 0, dragZone);
+        renderAll();
+      },
+    },
+      el("span", { class: "zone-grip", title: "Drag to reorder", "aria-hidden": "true" }, "⋮⋮"),
+      el("input", {
+        type: "text", class: "zone-name", value: z.name, maxlength: "40", "aria-label": `Zone ${z.id} name`,
+        oninput: (e) => { z.name = e.target.value; renderHeader(); },
+        onkeydown: (e) => { if (e.key === "Enter") e.target.blur(); },
+      }),
+      el("span", { class: "zone-count muted small", title: `${plural(count, "strip")} in this zone` }, String(count)),
+      area,
+      el("button", { type: "button", class: "btn btn-small btn-ghost", title: "Move up", "aria-label": `Move ${z.name} up`, disabled: i === 0, onclick: () => moveZone(z, -1) }, "↑"),
+      el("button", { type: "button", class: "btn btn-small btn-ghost", title: "Move down", "aria-label": `Move ${z.name} down`, disabled: i === S.zones.length - 1, onclick: () => moveZone(z, 1) }, "↓"),
+      builtin
+        ? el("span", { class: "zone-lock muted small", title: "Built-in zone: rename it, but it can't be deleted" }, "built-in")
+        : el("button", { type: "button", class: "btn btn-small btn-danger btn-ghost", title: "Delete zone (its strips move to Inside)", "aria-label": `Delete ${z.name}`, onclick: () => deleteZone(z) }, "Delete"),
+    );
+    return row;
+  }));
+}
 
 // ---------- board matching ----------
 
@@ -391,19 +509,21 @@ function renderChannel(c, ch, output, ip) {
     }),
     "Reversed");
 
-  // Default zone is inside; stored only when "outside" so untouched channels stay {"name": ""} and get trimmed on save.
+  // No zone = the built-in Inside zone; stored only when it's another zone, so untouched channels stay {"name": ""}
+  // and get trimmed on save. Zones come from the Zones panel (S.zones, draft order).
+  const current = entry.zone && S.zones.some((z) => z.id === entry.zone) ? entry.zone : "inside";
   const zoneSelect = el("select", {
     class: "channel-zone small",
     "aria-label": `Channel ${ch + 1} zone`,
-    title: "Inside or outside zone (scenes may not mix zones)",
+    title: "Zone: groups strips on the Lights page; its area (inside/outside) keeps scenes from mixing the two",
     onchange: (e) => {
-      if (e.target.value === "outside") entry.zone = "outside";
+      if (e.target.value !== "inside") entry.zone = e.target.value;
       else delete entry.zone;
       renderHeader();
+      renderZones();
     },
   },
-    el("option", { value: "inside", selected: (entry.zone || "inside") === "inside" }, "inside"),
-    el("option", { value: "outside", selected: entry.zone === "outside" }, "outside"),
+    ...S.zones.map((z) => el("option", { value: z.id, selected: z.id === current }, z.name.trim() || z.id)),
   );
 
   return el("div", { class: "channel" },
@@ -496,6 +616,7 @@ function renderHeader() {
 
 function renderAll() {
   renderHeader();
+  renderZones();
   renderControllers();
   renderDiscovery();
 }
@@ -599,6 +720,7 @@ async function load() {
   const meta = await api("GET", "/config");
   S.meta = meta;
   S.original = meta.controllers || {};
+  S.originalZones = meta.zones || null;
   resetDraft();
   showConfigProblems(meta);
 }
@@ -606,15 +728,18 @@ async function load() {
 function resetDraft() {
   S.controllers = controllersFromFile(S.original);
   S.saved = canonical(controllersToFile());
+  S.zones = zonesFromFile(S.originalZones);
+  S.savedZones = canonical(zonesToFile());
   S.open = new Set(S.controllers.map((c) => c.key));
 }
 
 async function save() {
   $("save-btn").disabled = true;
   try {
-    const res = await api("PUT", "/config", { controllers: controllersToFile() });
+    const res = await api("PUT", "/config", { controllers: controllersToFile(), zones: zonesToFile() });
     S.meta = res;
     S.original = res.controllers;
+    S.originalZones = res.zones || null;
     const openIds = new Set(S.controllers.filter((c) => S.open.has(c.key)).map((c) => c.id.trim()));
     resetDraft();
     S.open = new Set(S.controllers.filter((c) => openIds.has(c.id)).map((c) => c.key));
@@ -693,6 +818,11 @@ async function bootstrap() {
     renderAll();
   });
   $("add-controller-btn").addEventListener("click", () => openControllerDialog({ mode: "add" }));
+  $("add-zone-btn").addEventListener("click", addZone);
+  // Zone names re-render the channel selects once editing ends.
+  $("zones-list").addEventListener("focusout", (e) => setTimeout(() => {
+    if (e.target.matches("input[type=text]") && document.activeElement !== e.target) renderAll();
+  }));
   $("refresh-btn").addEventListener("click", refreshBoards);
   $("rescan-btn").addEventListener("click", async () => {
     try {
