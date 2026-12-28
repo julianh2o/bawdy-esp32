@@ -9,7 +9,7 @@ from typing import Any, Callable
 from wled import WledBrowser, WledController, WledError, normalize_mac
 from wled.models import channel_warnings
 
-from lightd.config import ControllerStore
+from lightd.config import BUILTIN_ZONES, ControllerStore, default_zones
 
 log = logging.getLogger(__name__)
 
@@ -44,9 +44,19 @@ class ControllerEntry:
     def reversed(self, index: int) -> bool:
         return bool(self.channel_config(index).get("reversed"))
 
+    # zone id -> {id, name, area}; set by the Registry from the zone list.
+    zone_map: dict[str, dict[str, str]] = {z["id"]: z for z in BUILTIN_ZONES}
+
     def zone(self, index: int) -> str:
         z = self.channel_config(index).get("zone")
-        return z if z in ("inside", "outside") else "inside"
+        return z if z in self.zone_map else "inside"
+
+    def zone_info(self, index: int) -> dict[str, str]:
+        return self.zone_map.get(self.zone(index)) or {"id": "inside", "name": "Inside", "area": "inside"}
+
+    def area(self, index: int) -> str:
+        """inside|outside: what scene isolation checks."""
+        return self.zone_info(index)["area"]
 
     def to_dict(self) -> dict[str, Any]:
         c = self.controller
@@ -63,6 +73,8 @@ class ControllerEntry:
                 "target": f"{self.id}/{i + 1}",
                 "name": cfg.get("name", ""),
                 "zone": self.zone(i),
+                "zone_name": self.zone_info(i)["name"],
+                "area": self.area(i),
                 "reversed": bool(cfg.get("reversed")),
                 "on_board": ch is not None,
                 **({k: v for k, v in ch.to_dict().items() if k not in ("index", "name")} if ch else {"length": None}),
@@ -104,6 +116,7 @@ class Registry:
         self.segments = segments  # lightd.segments.SegmentStore: known-good segment snapshots (optional)
         self._factory = controller_factory or WledController
         self._entries: dict[str, ControllerEntry] = {}
+        self._zones: list[dict[str, str]] = default_zones()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -112,10 +125,20 @@ class Registry:
 
     def load(self) -> dict[str, dict[str, Any]]:
         """(Re)read controllers.json. Keeps existing controllers (and their board info) when ip/port match."""
-        return self.apply(self.store.load())
+        controllers, zones = self.store.load_all()
+        return self.apply(controllers, zones)
 
-    def apply(self, controllers: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def zones(self) -> list[dict[str, str]]:
+        """The zone list in display order (built-ins included)."""
         with self._lock:
+            return [dict(z) for z in self._zones]
+
+    def apply(self, controllers: dict[str, dict[str, Any]], zones: list[dict[str, str]] | None = None
+              ) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            if zones is not None:
+                self._zones = [dict(z) for z in zones]
+            zone_map = {z["id"]: z for z in self._zones}
             old = self._entries
             new: dict[str, ControllerEntry] = {}
             for cid, cfg in controllers.items():
@@ -126,6 +149,7 @@ class Registry:
                 else:
                     controller = self._factory(cfg["ip"], port=cfg["port"], transport=self.transport)
                     new[cid] = ControllerEntry(cid, cfg, controller)
+                new[cid].zone_map = zone_map
             self._entries = new
         self._follow_discovery()
         return controllers

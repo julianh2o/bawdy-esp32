@@ -47,7 +47,9 @@ def _target_zone(target: str, registry: Any) -> str | None:
     entry = registry.get(t.controller_id)
     if entry is None:
         return None
-    return entry.zone(t.channel)
+    # A channel's zone counts by its area (inside|outside), so custom zones keep the isolation rule.
+    area = getattr(entry, "area", None)
+    return str(area(t.channel)) if callable(area) else entry.zone(t.channel)
 
 
 def entry_targets(entry: dict[str, Any], planes: Any = None) -> list[str]:

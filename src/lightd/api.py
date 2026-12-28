@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from wled import WledController, WledError
 
 from lightd import logs
-from lightd.config import ConfigError, ControllerStore, write_json_atomic
+from lightd.config import ConfigError, ControllerStore, validate_zones, write_json_atomic
 from lightd.lua import RUNTIME_PATH, PatternError, Pattern
 from lightd.patterns import LibraryError, PatternLibrary
 from lightd.planes import MAX_GUIDE_BYTES, PlaneError, PlaneStore, channel_coords, resolve
@@ -228,7 +228,7 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
         return 200, RUNTIME_PATH.read_text(encoding="utf-8")
 
     if head == "controllers" and len(parts) == 1 and method == "GET":
-        return 200, {"controllers": _controllers(app)}
+        return 200, {"controllers": _controllers(app), "zones": app.registry.zones()}
 
     if head == "controllers" and parts[1:] == ["refresh"] and method == "POST":
         # Re-read every board's info, outputs and segments now instead of waiting for the next periodic refresh.
@@ -259,9 +259,10 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
             return 200, _config_state(app)
         if len(parts) == 1 and method == "PUT":
             if "controllers" not in body:
-                raise ApiError(400, "Expected {'controllers': {...}}")
-            data = app.store.save(body["controllers"])
-            app.registry.apply(data)
+                raise ApiError(400, "Expected {'controllers': {...}[, 'zones': [...]]}")
+            zones = validate_zones(body["zones"]) if body.get("zones") is not None else None
+            data = app.store.save(body["controllers"], zones)
+            app.registry.apply(data, app.store.load_zones())
             log.info("Configuration saved: %d controller(s)", len(data))
             return 200, {"status": "ok", **_config_state(app)}
         if parts[1:] == ["reload"] and method == "POST":
@@ -673,10 +674,11 @@ def _controllers(app: Lightd) -> list[dict[str, Any]]:
 def _config_state(app: Lightd) -> dict[str, Any]:
     """controllers.json as stored, with where it lives and whether lightd can write it."""
     try:
-        controllers, error = app.store.load(), None
+        (controllers, zones), error = app.store.load_all(), None
     except ConfigError as e:
-        controllers, error = {}, str(e)
-    return {"path": str(app.store.path), "writable": app.store.writable, "error": error, "controllers": controllers}
+        controllers, zones, error = {}, app.registry.zones(), str(e)
+    return {"path": str(app.store.path), "writable": app.store.writable, "error": error, "controllers": controllers,
+            "zones": zones}
 
 
 def _source(body: dict[str, Any]) -> str:
