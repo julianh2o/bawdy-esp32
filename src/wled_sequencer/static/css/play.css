@@ -4,6 +4,7 @@
  */
 
 body.play-page {
+  --danger: #b62340;
   height: 100vh;
   height: 100dvh;
   min-height: 0;
@@ -45,7 +46,7 @@ main.play {
 }
 .card h2 { margin: 0 0 6px; font-size: 12px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
 
-.controls button {
+.controls button, .clear-dialog button {
   font: inherit;
   font-size: 14px;
   color: var(--text);
@@ -61,22 +62,36 @@ main.play {
 .controls button:disabled { opacity: 0.5; cursor: default; }
 .controls button.small { min-height: 32px; font-size: 12px; }
 
-.looper-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
-.record { flex: 1; font-weight: 650; }
+.looper-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+.record { font-weight: 650; }
+.looper-head .record, .looper-head #clear { padding-inline: 8px; }
+.looper-head .record { min-width: 0; overflow-wrap: anywhere; }
+.looper-head #clear { flex: none; display: inline-flex; align-items: center; gap: 4px; }
+.controls button.danger, .clear-dialog button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.trails-switch { display: flex; gap: 3px; align-items: center; font-size: 12px; cursor: pointer; }
+.trails-switch input { flex: none; margin: 0; accent-color: var(--iris); }
 .controls .record { background: #d4304e; border-color: #d4304e; color: #fff; }
 .controls .record.recording { animation: rec-pulse 1s ease-in-out infinite; }
 @keyframes rec-pulse { 50% { box-shadow: 0 0 0 6px rgba(212, 48, 78, 0.35); background: #ff4d6d; } }
 
 .layers { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
-.layer { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: auto auto; gap: 4px 6px; align-items: center; color: var(--text); }
+.layer { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: auto auto; gap: 4px 6px; align-items: center; color: var(--text); padding: 4px 6px; border: 1px solid var(--border); border-inline-start: 3px solid var(--loop-tint); border-radius: 8px; cursor: pointer; touch-action: manipulation; }
+.layer.selected { border-color: var(--loop-tint); background: color-mix(in srgb, var(--loop-tint) 16%, var(--surface)); }
 .layer.muted { opacity: 0.55; }
-.layer .layer-name { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; background: none; border: none; padding: 0 2px; min-height: 30px; }
+.layer .layer-name { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 2px; }
 .layer input.layer-name { font: inherit; border: 1px solid var(--iris); border-radius: 6px; background: var(--surface); color: var(--text); -webkit-user-select: text; user-select: text; }
 .layer button { min-height: 30px; font-size: 12px; padding: 0 8px; }
-.timeline { grid-column: 1 / -1; grid-row: 2; position: relative; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
-.playhead { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px; background: var(--iris); border-radius: 2px; }
+.timeline { grid-column: 1 / -1; grid-row: 2; position: relative; height: 20px; }
+.waveform { width: 100%; height: 100%; display: block; }
+.playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text); box-shadow: 0 0 2px var(--surface); border-radius: 2px; }
 
-.modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.clear-dialog { max-width: min(360px, calc(100% - 24px)); padding: 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+.clear-dialog::backdrop { background: rgb(0 0 0 / 60%); }
+.clear-dialog h2 { margin: 0 0 16px; font-size: 18px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+.modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.modes button { padding-inline: 4px; }
 .plane-chips { display: flex; flex-wrap: wrap; gap: 6px; font-size: 13px; color: var(--muted); }
 .plane-chips button { min-height: 36px; font-size: 13px; border-radius: 999px; }
 
@@ -93,6 +108,8 @@ main.play {
 .controls .done { margin-top: auto; }
 
 /* touch pad */
+.pad-area { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 6px; min-width: 0; min-height: 0; }
+.mode-description { margin: 0; padding: 4px 8px; color: var(--text); font-size: 14px; line-height: 1.35; }
 .pad {
   position: relative;
   min-height: 0;
@@ -104,6 +121,8 @@ main.play {
   cursor: crosshair;
 }
 .trails { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+.record-countdown { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; color: #fff; font-size: clamp(48px, 16vw, 120px); font-weight: 750; text-shadow: 0 3px 18px #000; font-variant-numeric: tabular-nums; pointer-events: none; }
+.record-countdown[hidden] { display: none; }
 .brushes {
   position: absolute;
   left: 0;

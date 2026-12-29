@@ -1,18 +1,30 @@
 import {
-  addPoint, alignStroke, angleToHue, loopLength, phaseAt, shouldRelease,
-  MAX_LAYERS, MAX_STROKES, POINT_INTERVAL,
-} from "./play-loop.js";
+  addPoint, alignStroke, angleToHue, liveStrokeDeadline, loopLength, phaseAt, shouldRelease,
+  MAX_LAYERS, MAX_STROKES, POINT_INTERVAL, LOOP_COLOURS, motionEnvelope, nextBoundary,
+} from "./play-loop.js?v=3";
+import { iconize } from "./icons.js";
 
 const API = "/engine/api";
 const SAVED_RUNS = "lightd.play.runs";
 const SAVED_PLANES = "lightd.play.planes";
-const MODES = { sweeps: "Sweeps", ripples: "Ripples", draw: "Draw" };
+const SAVED_TRAILS = "lightd.play.trails";
+const MODES = {
+  sweeps: ["Sweeps", "Drag to push a bar of colour across the wall. Flick and let go to send it gliding."],
+  ripples: ["Ripples", "Tap for a white ring. Swipe to launch a coloured ring from where you started."],
+  draw: ["Draw", "Paint with your finger. Pick a brush below."],
+  slice: ["Slice", "Swipe to slash the wall; it unzips to show your colour."],
+  zoom: ["Zoom", "Two fingers. Spread to fly through the stars, pinch to pull them in, twist to spiral."],
+  grid: ["Grid", "Two fingers. Spread or pinch to zoom the grid, twist to turn it, drag to slide it."],
+  lines: ["Lines", "Swipe to send white lines crawling that way. Swipe again to cross them."],
+};
+const pairedMode = (name) => name === "zoom" || name === "grid";
 const BRUSHES = new Set(["rainbow", "glitter", "twinkle", "flame"]);
-const LIVE_TTL = 8;
+
 const $ = (id) => document.getElementById(id);
 const pad = $("pad");
 const kiosk = new URLSearchParams(location.search).has("kiosk");
-const emptyLoops = () => ({ anchor: 0, base: 0, layers: [] });
+const emptyLoops = (colourCount = 0) => ({ anchor: 0, base: 0, colourCount, layers: [] });
+const loopTint = (count) => LOOP_COLOURS[count % LOOP_COLOURS.length];
 const wallTime = () => performance.timeOrigin + performance.now();
 const serverNow = () => (wallTime() + clockOffset) / 1000;
 const clamp = (v) => Math.min(1, Math.max(0, v));
@@ -23,12 +35,17 @@ const managedRun = (plane, run) => run?.pattern === "play" && run.params?.slot =
 
 let clockOffset = 0;
 let planes = [];
+const planesById = new Map();
 let selected = new Set();
 let mode = "sweeps";
 let brush = "rainbow";
 let loops = emptyLoops();
+let selectedId = null;
+let showAllTrails = readLocal(SAVED_TRAILS) !== false;
 let recording = null;
+let countdownTimer;
 let live = [];
+const liveDeadlines = new WeakMap();
 let liveDirty = false;
 let lastActivity = performance.now();
 let ready = false;
@@ -36,6 +53,8 @@ let busy = false;
 let pushing = false;
 let pendingLive = Promise.resolve();
 const held = new Map();
+const pinchTouches = new Map();
+let pinch = null;
 const snapshots = new Map(Object.entries(readLocal(SAVED_RUNS) || {}));
 const playheads = new Map();
 const previews = [];
@@ -73,7 +92,7 @@ async function syncClock(tries = 3) {
     const rtt = received - sent;
     if (rtt < best.rtt) best = { rtt, offset: ping.updated * 1000 - (sent + received) / 2 };
   }
-  if (!held.size) clockOffset = best.offset;
+  if (!held.size && !recording) clockOffset = best.offset;
 }
 
 // ----- plane ownership -----
@@ -209,17 +228,22 @@ async function exclusive(action) {
 
 async function saveLayers(doc) {
   await putValue("layers", doc);
-  if (loops.layers.length && !doc.layers.length) lastActivity = performance.now();
+  if (loops.layers.length && !doc.layers.length) {
+    lastActivity = performance.now();
+    if (recording?.waiting) stopRecording();
+  }
   loops = doc;
   renderLayers();
 }
 
 function setLayers(layers) {
-  return saveLayers(layers.length ? { ...loops, layers } : emptyLoops());
+  return saveLayers(layers.length ? { ...loops, layers } : emptyLoops(loops.colourCount));
 }
 
 async function release() {
   held.clear();
+  pinchTouches.clear();
+  pinch = null;
   previews.length = 0;
   live = [];
   liveDirty = false;
@@ -227,7 +251,7 @@ async function release() {
 }
 
 function defaultName(stroke) {
-  return stroke.mode === "draw" ? `Draw: ${stroke.brush}` : MODES[stroke.mode];
+  return stroke.mode === "draw" ? `Draw: ${stroke.brush}` : MODES[stroke.mode]?.[0];
 }
 
 function captureStroke(stroke) {
@@ -238,18 +262,54 @@ function captureStroke(stroke) {
   }
 }
 
+function stopRecording() {
+  recording = null;
+  clearTimeout(countdownTimer);
+  $("record-countdown").hidden = true;
+}
+
+function updateCountdown(now = serverNow()) {
+  clearTimeout(countdownTimer);
+  if (!recording?.waiting) return;
+  const countdown = $("record-countdown");
+  const remaining = recording.start - now;
+  if (remaining <= 0) {
+    recording.waiting = false;
+    countdown.hidden = true;
+    renderControls();
+    return;
+  }
+  const seconds = Math.ceil(remaining);
+  countdown.textContent = seconds;
+  countdown.setAttribute("aria-label", `Recording in ${seconds} ${seconds === 1 ? "second" : "seconds"}`);
+  countdown.hidden = false;
+  countdownTimer = setTimeout(updateCountdown, Math.max(1, (remaining - seconds + 1) * 1000));
+}
+
 async function toggleRecording() {
   if (busy || !ready) return;
   const t = serverNow();
+  if (recording?.waiting) {
+    updateCountdown(t);
+    if (recording.waiting) {
+      stopRecording();
+      renderControls();
+      return;
+    }
+  }
   if (!recording) {
     if (!selected.size) return message("Pick at least one plane to record", true);
     message();
-    recording = { start: t, events: [] };
+    const waiting = loops.layers.length > 0 && loops.base > 0;
+    // Use the exact boundary even if the browser wakes the timer late. captureStroke
+    // accepts a release at/after this timestamp; the save trims any earlier samples.
+    recording = { start: waiting ? nextBoundary(t, loops.anchor, loops.base) : t, events: [], waiting };
+    if (waiting) updateCountdown(t);
     renderControls();
     return;
   }
   const take = recording;
-  recording = null;
+  stopRecording();
   const unfinished = [...held.values()].map((stroke) => ({ ...stroke, pts: [...stroke.pts], end: t }));
   const events = [...take.events, ...unfinished].map((stroke) => ({
     ...stroke, pts: stroke.pts.filter(([time]) => time >= take.start),
@@ -266,11 +326,14 @@ async function toggleRecording() {
     const layer = {
       id: globalThis.crypto?.randomUUID?.() || `${t}-${Math.random().toString(36).slice(2)}`,
       name: defaultName(first), mode: first.mode, brush: first.brush, colour: first.colour,
+      tint: loopTint(loops.colourCount),
+      // Lua phases against the shared anchor. Use the absolute sample times so a take
+      // starting on any leader boundary is placed at that same phase in the longer ring.
       planes: targets, len, muted: false, events: strokes.map((stroke) => alignStroke(stroke, anchor, len)),
     };
     try {
       for (const plane of targets) await grabPlane(plane);
-      await saveLayers({ anchor, base, layers: [...loops.layers, layer].slice(-MAX_LAYERS) });
+      await saveLayers({ anchor, base, colourCount: loops.colourCount + 1, layers: [...loops.layers, layer].slice(-MAX_LAYERS) });
     } catch (error) {
       recording = take; // keep the captured gesture(s) available for a retry
       throw error;
@@ -280,11 +343,12 @@ async function toggleRecording() {
 
 function tick() {
   const now = serverNow();
+  const nowMs = performance.now();
   const count = live.length;
-  live = live.filter((stroke) => stroke.end === undefined || now - stroke.end < LIVE_TTL);
+  live = live.filter((stroke) => stroke.end === undefined || now < liveDeadlines.get(stroke));
   if (live.length !== count) liveDirty = true;
-  if (ready && !busy && snapshots.size && shouldRelease(performance.now(), lastActivity, held.size, loops.layers.length)) {
-    lastActivity = performance.now(); // pace retries if a disconnected lightd can't restore yet
+  if (ready && !busy && snapshots.size && shouldRelease(nowMs, lastActivity, held.size, loops.layers.length, live.length)) {
+    lastActivity = nowMs; // pace retries if a disconnected lightd can't restore yet
     void exclusive(release);
   } else {
     pushLive();
@@ -294,15 +358,15 @@ function tick() {
 // ----- pad and display -----
 
 function point(event) {
-  const rect = pad.getBoundingClientRect();
+  const rect = canvas.getBoundingClientRect();
   return [serverNow(), clamp((event.clientX - rect.left) / Math.max(1, rect.width)),
     clamp((event.clientY - rect.top) / Math.max(1, rect.height))];
 }
 
 function preview(stroke, sample) {
+  if (stroke.mode === "draw" || pairedMode(stroke.mode)) return;
   const [, x, y] = sample;
-  const colour = stroke.mode === "sweeps" ? stroke.colour : stroke.mode === "ripples" ? "white"
-    : `hsl(${(sample[0] * 160) % 360} 92% 66%)`;
+  const colour = stroke.mode === "sweeps" ? stroke.colour : "white";
   previews.push({ x, y, colour, time: performance.now() });
   if (previews.length > 256) previews.shift();
 }
@@ -312,51 +376,119 @@ function evictStroke() {
   if (index !== -1) live.splice(index, 1);
 }
 
+function startStroke(id, sample, geometry = {}) {
+  const stroke = {
+    mode, brush, colour: $("colour").value, size: Number($("size").value), planes: [...selected],
+    pts: [sample], origin: sample.slice(1, 3), ...geometry,
+  };
+  if (live.length >= MAX_STROKES) evictStroke();
+  live.push(stroke);
+  held.set(id, stroke);
+  preview(stroke, sample);
+  lastActivity = performance.now();
+  liveDirty = true;
+  pushLive();
+}
+
+function pinchGeometry() {
+  const [[ax, ay], [bx, by]] = pinchTouches.values();
+  const dx = (bx - ax) * canvas.clientWidth;
+  const dy = (by - ay) * canvas.clientHeight;
+  return { x: (ax + bx) / 2, y: (ay + by) / 2, distance: Math.hypot(dx, dy), angle: Math.atan2(dy, dx) };
+}
+
+function pinchPoint() {
+  const { x, y, distance, angle } = pinchGeometry();
+  if (distance >= 2) {
+    const delta = angle - pinch.angle;
+    pinch.rotation += Math.atan2(Math.sin(delta), Math.cos(delta));
+    pinch.angle = angle;
+  }
+  return [serverNow(), x, y, distance / pinch.distance, pinch.rotation];
+}
+
+function appendSample(stroke, sample) {
+  const [t, x, y, ...transform] = sample;
+  if (addPoint(stroke.pts, [t, x, y], false, ...transform)) {
+    preview(stroke, sample);
+    liveDirty = true;
+  }
+  lastActivity = performance.now();
+}
+
 pad.addEventListener("pointerdown", (event) => {
   if (event.button !== 0 || event.target.closest("button, input, select, #brushes") || !ready || busy) return;
+  if (pairedMode(mode) && (event.pointerType !== "touch" || pinchTouches.size >= 2)) return;
   if (!selected.size) return message("Pick at least one plane", true);
   if (held.size >= MAX_STROKES) return;
   if (!held.size && !snapshots.size) message();
   event.preventDefault();
   pad.setPointerCapture(event.pointerId);
   const sample = point(event);
-  const stroke = {
-    mode, brush, colour: $("colour").value, size: Number($("size").value), planes: [...selected],
-    pts: [sample], origin: sample.slice(1),
-  };
-  if (live.length >= MAX_STROKES) evictStroke();
-  live.push(stroke);
-  held.set(event.pointerId, stroke);
-  preview(stroke, sample);
-  lastActivity = performance.now();
-  liveDirty = true;
-  pushLive();
+  if (!pairedMode(mode)) {
+    startStroke(event.pointerId, sample);
+    return;
+  }
+  pinchTouches.set(event.pointerId, sample.slice(1));
+  if (pinchTouches.size < 2) return;
+  const { x, y, distance, angle } = pinchGeometry();
+  const id = pinchTouches.keys().next().value;
+  pinch = { id, distance: Math.max(2, distance), angle, rotation: 0, queued: false };
+  // Optional UI metadata lets replay draw the contacts in their original orientation and spacing.
+  const span = pinch.distance / Math.max(1, Math.min(canvas.clientWidth, canvas.clientHeight));
+  startStroke(id, [sample[0], x, y, 1, 0], { span, angle });
 });
 
 pad.addEventListener("pointermove", (event) => {
-  const stroke = held.get(event.pointerId);
-  if (!stroke) return;
-  const sample = point(event);
-  if (addPoint(stroke.pts, sample)) {
-    preview(stroke, sample);
-    liveDirty = true;
+  if (pinchTouches.has(event.pointerId)) {
+    pinchTouches.set(event.pointerId, point(event).slice(1));
+    const gesture = pinch;
+    if (gesture && !gesture.queued) {
+      gesture.queued = true;
+      // Both contacts can move in the same frame; sample only after their events arrive.
+      requestAnimationFrame(() => {
+        if (pinch !== gesture) return;
+        gesture.queued = false;
+        appendSample(held.get(gesture.id), pinchPoint());
+      });
+    }
+    return;
   }
-  lastActivity = performance.now();
+  const stroke = held.get(event.pointerId);
+  if (stroke) appendSample(stroke, point(event));
 });
 
 function finishStroke(event, cancelled = false) {
-  const stroke = held.get(event.pointerId);
+  const id = event.pointerId;
+  const isPinch = pinchTouches.has(id);
+  const key = isPinch ? pinch?.id : id;
+  const stroke = held.get(key);
+  let sample;
+  if (stroke && !cancelled) {
+    sample = point(event);
+    if (isPinch) {
+      pinchTouches.set(id, sample.slice(1));
+      sample = pinchPoint();
+    }
+  }
+  if (isPinch) {
+    pinchTouches.delete(id);
+    pinch = null;
+  }
   if (!stroke) return;
-  held.delete(event.pointerId);
+  held.delete(key);
   lastActivity = performance.now();
   if (cancelled) {
     live = live.filter((item) => item !== stroke);
   } else {
-    const sample = point(event);
     const last = stroke.pts.at(-1);
     sample[0] = Math.max(last[0], sample[0]);
-    if (sample[1] !== last[1] || sample[2] !== last[2]) addPoint(stroke.pts, sample, true);
+    if (sample.some((value, i) => i > 0 && value !== last[i])) {
+      const [t, x, y, ...transform] = sample;
+      addPoint(stroke.pts, [t, x, y], true, ...transform);
+    }
     stroke.end = sample[0];
+    liveDeadlines.set(stroke, liveStrokeDeadline(stroke, planesById));
     captureStroke(stroke);
     preview(stroke, sample);
   }
@@ -395,8 +527,8 @@ function renderPlanes() {
 
 function renderControls() {
   const rec = $("record");
-  rec.textContent = recording ? "Stop recording" : "Record";
-  rec.classList.toggle("recording", !!recording);
+  rec.textContent = recording?.waiting ? "Waiting…" : recording ? "Stop recording" : "Record";
+  rec.classList.toggle("recording", !!recording && !recording.waiting);
   rec.setAttribute("aria-pressed", String(!!recording));
   rec.disabled = !ready || busy || (!recording && !selected.size);
   $("clear").disabled = !ready || busy || !loops.layers.length;
@@ -406,9 +538,11 @@ function renderControls() {
 
 function renderMode() {
   pad.dataset.mode = mode;
+  $("mode-description").textContent = MODES[mode][1];
   $("brushes").hidden = mode !== "draw";
-  $("colour-setting").hidden = mode !== "sweeps";
-  $("size-setting").hidden = mode !== "draw";
+  $("colour-setting").hidden = mode !== "sweeps" && mode !== "slice";
+  $("colour-label").textContent = mode === "slice" ? "Slice colour" : "Sweep colour";
+  $("size-setting").hidden = mode !== "draw" && mode !== "lines";
   for (const el of document.querySelectorAll("button[data-mode]")) {
     el.setAttribute("aria-pressed", String(el.dataset.mode === mode));
   }
@@ -421,13 +555,52 @@ function editLayer(id, update) {
   return exclusive(() => setLayers(loops.layers.flatMap((layer) => layer.id === id ? update(layer) : [layer])));
 }
 
+function selectLayer(id) {
+  selectedId = selectedId === id ? null : id;
+  for (const row of $("layers").querySelectorAll(".layer")) {
+    const current = row.dataset.id === selectedId;
+    row.classList.toggle("selected", current);
+    row.setAttribute("aria-current", String(current));
+  }
+}
+
+function waveform(layer) {
+  const wave = document.createElement("canvas");
+  wave.className = "waveform";
+  const envelope = motionEnvelope(layer.events, layer.len);
+  wave.width = envelope.length * 4;
+  wave.height = 40;
+  const g = wave.getContext("2d");
+  if (g) {
+    g.fillStyle = layer.tint;
+    envelope.forEach((amount, index) => {
+      if (amount <= 0) return;
+      const half = Math.max(1, amount * (wave.height / 2 - 1));
+      g.fillRect(index * 4, wave.height / 2 - half, 3, half * 2);
+    });
+  }
+  return wave;
+}
+
 function renderLayers() {
   playheads.clear();
+  if (!loops.layers.some((layer) => layer.id === selectedId)) selectedId = null;
   const rows = loops.layers.map((layer) => {
     const row = document.createElement("div");
     row.className = "layer";
+    row.dataset.id = layer.id;
+    row.tabIndex = 0;
+    row.setAttribute("role", "group");
+    row.setAttribute("aria-label", layer.name);
+    row.setAttribute("aria-current", String(layer.id === selectedId));
+    row.style.setProperty("--loop-tint", layer.tint);
+    row.classList.toggle("selected", layer.id === selectedId);
     row.classList.toggle("muted", !!layer.muted);
-    const name = button(layer.name, () => {
+    const name = document.createElement("span");
+    name.className = "layer-name";
+    name.textContent = layer.name;
+    name.title = "Hold to rename";
+    function rename() {
       const input = document.createElement("input");
       input.className = "layer-name";
       input.setAttribute("aria-label", "Layer name");
@@ -439,6 +612,7 @@ function renderLayers() {
         finished = true;
         const text = input.value.trim();
         input.replaceWith(name);
+        if (document.activeElement === document.body) row.focus({ preventScroll: true });
         if (save && text && text !== layer.name) void editLayer(layer.id, (old) => [{ ...old, name: text }]);
       };
       input.addEventListener("blur", () => finish(true));
@@ -451,16 +625,50 @@ function renderLayers() {
       name.replaceWith(input);
       input.focus();
       input.select();
+    }
+    let press = null;
+    let suppressClick = false;
+    function cancelPress() {
+      if (press) clearTimeout(press.timer);
+      press = null;
+    }
+    row.addEventListener("pointerdown", (event) => {
+      if (!event.isPrimary || event.button !== 0) return;
+      suppressClick = false;
+      if (busy || event.target !== name) return;
+      cancelPress();
+      press = { id: event.pointerId, x: event.clientX, y: event.clientY, timer: setTimeout(() => {
+        cancelPress();
+        if (busy || !name.isConnected) return;
+        suppressClick = true;
+        rename();
+      }, 500) };
     });
-    name.className = "layer-name";
-    name.title = "Rename layer";
+    row.addEventListener("pointermove", (event) => {
+      if (press?.id === event.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 8) {
+        suppressClick = true;
+        cancelPress();
+      }
+    });
+    for (const type of ["pointerup", "pointercancel", "pointerleave", "lostpointercapture"]) {
+      row.addEventListener(type, (event) => { if (press?.id === event.pointerId) cancelPress(); });
+    }
+    name.addEventListener("contextmenu", (event) => event.preventDefault());
+    row.addEventListener("click", (event) => {
+      if (!suppressClick && !event.target.closest("button, input")) selectLayer(layer.id);
+    });
+    row.addEventListener("keydown", (event) => {
+      if (event.target !== row || (event.key !== "Enter" && event.key !== " ")) return;
+      event.preventDefault();
+      if (!event.repeat) selectLayer(layer.id);
+    });
     const line = document.createElement("div");
     line.className = "timeline";
     line.title = `${Number(layer.len.toFixed(2))} s`;
     line.setAttribute("aria-hidden", "true");
     const head = document.createElement("span");
     head.className = "playhead";
-    line.append(head);
+    line.append(waveform(layer), head);
     playheads.set(layer, head);
     const mute = button(layer.muted ? "Unmute" : "Mute", () => editLayer(layer.id, (old) => [{ ...old, muted: !old.muted }]));
     mute.setAttribute("aria-pressed", String(!!layer.muted));
@@ -480,6 +688,123 @@ const ringStops = Array.from({ length: 13 }, (_, i) => {
   return [i / 12, `hsl(${angleToHue(Math.cos(angle), Math.sin(angle)) * 360} 100% 60%)`];
 });
 
+const TRAIL_AGE = 0.6;
+
+function paintDot(x, y, radius, colour, alpha) {
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = colour;
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, 2 * Math.PI);
+  ctx.fill();
+}
+
+// Evaluate Catmull–Rom halfway between b and c (two segments per captured interval).
+const midpoint = (a, b, c, d) => (-a + 9 * b + 9 * c - d) / 16;
+const lerp = (a, b, f) => a + (b - a) * f;
+
+function paintPath(points, thickness, colour, taperedEnd = true) {
+  if (!points.length) return;
+  const curve = [points[0]];
+  const travel = [0];
+  for (let i = 1; i < points.length; i++) {
+    const [a, b, c, d] = [points[i - 2] || points[i - 1], points[i - 1], points[i], points[i + 1] || points[i]];
+    curve.push([midpoint(a[0], b[0], c[0], d[0]), midpoint(a[1], b[1], c[1], d[1]), (b[2] + c[2]) / 2], c);
+    for (let j = curve.length - 2; j < curve.length; j++) {
+      travel.push(travel[j - 1] + Math.hypot(curve[j][0] - curve[j - 1][0], curve[j][1] - curve[j - 1][1]));
+    }
+  }
+  const length = travel.at(-1);
+  if (!length) {
+    const [x, y, alpha] = points.at(-1);
+    paintDot(x, y, thickness / 2, colour(0), alpha);
+    return;
+  }
+  const radius = (along) => Math.max(0.25, thickness / 2 * Math.min(along / 0.15, taperedEnd ? (1 - along) / 0.15 : 1, 1));
+  for (let i = 1; i < curve.length; i++) {
+    const [x, y, alpha] = curve[i];
+    const [px, py, previousAlpha] = curve[i - 1];
+    if (travel[i] === travel[i - 1]) continue;
+    const start = travel[i - 1] / length, end = travel[i] / length;
+    const normal = Math.atan2(y - py, x - px) + Math.PI / 2;
+    let from = start;
+    // Break at the shoulders so even a two-sample stroke tapers at both tips.
+    for (const to of [0.15, taperedEnd ? 0.85 : 1, end]) {
+      if (to <= from || to > end) continue;
+      const a = (from - start) / (end - start), b = (to - start) / (end - start);
+      ctx.globalAlpha = lerp(previousAlpha, alpha, (a + b) / 2);
+      ctx.fillStyle = colour((from + to) / 2);
+      ctx.beginPath();
+      ctx.arc(lerp(px, x, a), lerp(py, y, a), radius(from), normal - Math.PI, normal - 2 * Math.PI, true);
+      ctx.arc(lerp(px, x, b), lerp(py, y, b), radius(to), normal, normal - Math.PI, true);
+      ctx.closePath();
+      ctx.fill();
+      from = to;
+    }
+  }
+}
+
+function paintStroke(stroke, samples, width, height, thickness, colour, taperedEnd) {
+  if (pairedMode(stroke.mode)) {
+    for (const side of [-1, 1]) {
+      const halfSpan = (stroke.span ?? 0.15) * Math.min(width, height) / 2 * side;
+      paintPath(samples.map(([[, x, y, scale = 1, rot = 0], alpha]) => {
+        const angle = (stroke.angle ?? 0) + rot;
+        return [x * width + Math.cos(angle) * scale * halfSpan, y * height + Math.sin(angle) * scale * halfSpan, alpha];
+      }), thickness, colour, taperedEnd);
+    }
+  } else {
+    paintPath(samples.map(([[, x, y], alpha]) => [x * width, y * height, alpha]), thickness, colour, taperedEnd);
+  }
+}
+
+function paintGhosts(now, width, height) {
+  // Highlighted trails go on top, even when the selected layer is muted or all trails are off.
+  const highlighted = loops.layers.find((layer) => layer.id === selectedId);
+  const visible = showAllTrails ? loops.layers.filter((layer) => layer !== highlighted && !layer.muted) : [];
+  if (highlighted) visible.push(highlighted);
+  for (const layer of visible) {
+    if (!(layer.len > 0)) continue;
+    const phase = phaseAt(now, loops.anchor, layer.len);
+    const active = layer === highlighted;
+    const thickness = active ? 8 : 4;
+    const opacity = active ? 0.9 : 0.4;
+    const colour = () => layer.tint || "#a66cff";
+    const window = Math.min(TRAIL_AGE, layer.len);
+    for (const stroke of layer.events) {
+      let segment = [];
+      let lastAge = Infinity;
+      const flush = () => {
+        if (!segment.length) return;
+        paintStroke(stroke, segment, width, height, thickness, colour, true);
+        segment = [];
+      };
+      for (const sample of stroke.pts) {
+        const age = phaseAt(phase, sample[0], layer.len);
+        // Stop at the playhead: later points wrap back in age, not in capture order.
+        if (age > lastAge || age >= window) flush();
+        if (age < window) segment.push([sample, opacity * (1 - age / window)]);
+        lastAge = age;
+      }
+      flush();
+    }
+  }
+}
+
+function paintLive(now, width, height) {
+  for (const stroke of live) {
+    const paired = pairedMode(stroke.mode);
+    if (!paired && stroke.mode !== "draw") continue;
+    const down = stroke.end === undefined;
+    const alpha = down ? 0.95 : clamp(1 - (now - stroke.end) / TRAIL_AGE) * 0.95;
+    if (!alpha) continue;
+    const samples = paired ? stroke.pts.filter(([stamp]) => now - stamp < TRAIL_AGE) : stroke.pts;
+    if (paired && !samples.length) samples.push(stroke.pts.at(-1));
+    const colour = paired ? () => "#fff" : (along) => `hsl(${along * 300} 92% 66%)`;
+    paintStroke(stroke, samples.map((sample) => [sample, alpha]), width, height,
+      paired ? 7 : 6 + stroke.size / 12, colour, !down);
+  }
+}
+
 function paint(time) {
   const now = serverNow();
   for (const [layer, head] of playheads) head.style.left = `${phaseAt(now, loops.anchor, layer.len) / layer.len * 100}%`;
@@ -491,6 +816,8 @@ function paint(time) {
     if (w && h) {
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.clearRect(0, 0, width, height);
+      ctx.globalAlpha = 1;
+      ctx.lineCap = "butt";
       if (mode === "ripples" && ctx.createConicGradient) {
         const ring = ctx.createConicGradient(0, width / 2, height / 2);
         for (const [at, colour] of ringStops) ring.addColorStop(at, colour);
@@ -498,13 +825,11 @@ function paint(time) {
         ctx.lineWidth = 5;
         ctx.strokeRect(3, 3, width - 6, height - 6);
       }
+      paintGhosts(now, width, height);
+      paintLive(now, width, height);
       while (previews.length && time - previews[0].time > 650) previews.shift();
       for (const p of previews) {
-        ctx.globalAlpha = 0.9 * clamp(1 - (time - p.time) / 650);
-        ctx.fillStyle = p.colour;
-        ctx.beginPath();
-        ctx.arc(p.x * width, p.y * height, 5, 0, 2 * Math.PI);
-        ctx.fill();
+        paintDot(p.x * width, p.y * height, 5, p.colour, 0.9 * clamp(1 - (time - p.time) / 650));
       }
       ctx.globalAlpha = 1;
     }
@@ -531,18 +856,45 @@ async function keepAwake() {
 }
 
 $("record").addEventListener("click", toggleRecording);
-$("clear").addEventListener("click", () => exclusive(() => setLayers([])));
+const trailsSwitch = $("show-trails");
+trailsSwitch.checked = showAllTrails;
+trailsSwitch.addEventListener("change", () => {
+  showAllTrails = trailsSwitch.checked;
+  try { localStorage.setItem(SAVED_TRAILS, JSON.stringify(showAllTrails)); } catch { /* optional */ }
+});
+
+const clearDialog = $("clear-dialog");
+let clearAction;
+function confirmClear(action, done = false) {
+  const count = loops.layers.length;
+  $("clear-title").textContent = `${done ? "Stop playback and clear" : "Clear"} all ${count} ${count === 1 ? "loop" : "loops"}?`;
+  clearAction = action;
+  clearDialog.returnValue = "cancel";
+  clearDialog.showModal();
+}
+
+clearDialog.addEventListener("close", () => {
+  const action = clearAction;
+  clearAction = null;
+  if (clearDialog.returnValue === "clear" && action) void exclusive(action);
+});
+iconize($("clear"), "trash");
+$("clear").addEventListener("click", () => confirmClear(() => saveLayers(emptyLoops())));
 $("done").addEventListener("click", () => {
-  if (loops.layers.length && !confirm("Stop playback and clear all loops?")) return;
-  void exclusive(async () => {
-    if (loops.layers.length) await setLayers([]);
-    recording = null;
+  const finish = async () => {
+    if (loops.layers.length || loops.colourCount) await saveLayers(emptyLoops());
+    stopRecording();
     await release();
-  });
+  };
+  if (loops.layers.length) confirmClear(finish, true);
+  else void exclusive(finish);
 });
 for (const el of document.querySelectorAll("button[data-mode], button[data-brush]")) {
   el.addEventListener("click", () => {
-    if (Object.hasOwn(MODES, el.dataset.mode)) mode = el.dataset.mode;
+    if (Object.hasOwn(MODES, el.dataset.mode) && mode !== el.dataset.mode) {
+      for (const id of pinchTouches.keys()) finishStroke({ pointerId: id }, true);
+      mode = el.dataset.mode;
+    }
     if (BRUSHES.has(el.dataset.brush)) brush = el.dataset.brush;
     renderMode();
   });
@@ -555,6 +907,7 @@ if (kiosk) {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    for (const id of pinchTouches.keys()) finishStroke({ pointerId: id }, true);
     for (const id of held.keys()) finishStroke({ pointerId: id }, true);
   } else {
     void keepAwake();
@@ -573,8 +926,16 @@ async function init() {
     ]);
     if (saved && (!Array.isArray(saved.value?.layers) || !Number.isFinite(saved.value.anchor)
         || !Number.isFinite(saved.value.base))) throw new Error("Invalid saved Play loops");
-    loops = saved?.value || emptyLoops();
+    if (saved) {
+      const { layers, colourCount, ...timing } = saved.value;
+      loops = {
+        ...timing,
+        colourCount: Number.isSafeInteger(colourCount) && colourCount >= layers.length ? colourCount : layers.length,
+        layers: layers.map((layer, index) => LOOP_COLOURS.includes(layer.tint) ? layer : { ...layer, tint: loopTint(index) }),
+      };
+    }
     planes = list.planes;
+    for (const plane of planes) planesById.set(plane.id, plane);
     const picks = readLocal(SAVED_PLANES);
     const fallback = planes.find((plane) => plane.name === "Tool Wall") || planes[0];
     const chosen = new Set(Array.isArray(picks) ? picks : fallback ? [fallback.id] : []);
