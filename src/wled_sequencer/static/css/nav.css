@@ -1,5 +1,5 @@
 /**
- * The page pills shared by every page's top bar: Controls (/), Lights (/interface), Planes (/planes), Wand (/wand).
+ * The page pills shared by every page's top bar: Controls (/), Lights (/interface), Planes (/planes), Wand (/wand), Play (/play).
  * The current page's pill has aria-current="page". Works on both bar styles: the light .topbar (config.css) and the
  * lilac gradient .top (dashboard.css). On narrow phones the row scrolls sideways instead of wrapping.
  */

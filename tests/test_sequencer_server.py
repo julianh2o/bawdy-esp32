@@ -69,6 +69,30 @@ class TestWebServer(unittest.TestCase):
         self.assertEqual(self.get("/css/wand.css")[0], 200)
         self.assertIn('href="/wand"', self.get("/")[1])  # linked from the dashboard
 
+    def test_play_page(self) -> None:
+        status, html = self.get("/play")
+        self.assertEqual(status, 200)
+        self.assertIn("/js/play.js", html)
+        self.assertIn('name="apple-mobile-web-app-capable"', html)
+        for id_ in ("pad", "trails", "record", "layers", "clear", "planes", "colour", "size", "done", "message",
+                    "brushes", "colour-setting", "size-setting"):
+            self.assertIn(f'id="{id_}"', html)
+        for mode in ("sweeps", "ripples", "draw"):
+            self.assertIn(f'data-mode="{mode}"', html)
+        for brush in ("rainbow", "glitter", "twinkle", "flame"):
+            self.assertIn(f'data-brush="{brush}"', html)
+        for url in ("/play?kiosk", "/play?kiosk=1"):  # kiosk mode is the same page, switched on in play.js
+            self.assertEqual(self.get(url), (status, html), url)
+        status, js = self.get("/js/play.js")
+        self.assertEqual(status, 200)
+        self.assertIn("./play-loop.js", js)
+        self.assertIn('has("kiosk")', js)
+        self.assertEqual(self.get("/js/play-loop.js")[0], 200)
+        status, css = self.get("/css/play.css")
+        self.assertEqual(status, 200)
+        self.assertIn("touch-action: none", css)
+        self.assertIn('href="/play"', self.get("/")[1])  # linked from the dashboard
+
     def test_interface_v3_layout(self) -> None:
         """The Interface stages on deck by clicking slots and sends from one button; the deck checkboxes,
         the Load to deck button and the setup links are gone."""
@@ -125,9 +149,9 @@ class TestWebServer(unittest.TestCase):
         self.assertIn('id="zones-list"', config_html)
 
     def test_page_pills_on_every_page(self) -> None:
-        """Controls, Lights, Planes and Wand share one pill row, the current page marked; Setup (/config) stays
+        """Controls, Lights, Planes, Wand and Play share one pill row, the current page marked; Setup (/config) stays
         reachable by URL only."""
-        pills = {"/": "Controls", "/interface": "Lights", "/planes": "Planes", "/wand": "Wand"}
+        pills = {"/": "Controls", "/interface": "Lights", "/planes": "Planes", "/wand": "Wand", "/play": "Play"}
         for page, name in pills.items():
             status, html = self.get(page)
             self.assertEqual(status, 200, page)
