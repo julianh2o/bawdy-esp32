@@ -228,27 +228,56 @@ pattern `play`, one plane run per selected plane with the plane id in the run pa
 
 | Key | Value | Written |
 |-----|-------|---------|
-| `play.live` | Strokes in progress plus recently finished ones (up to 24, oldest dropped): `{"mode": "sweeps"\|"ripples"\|"draw", "brush": "rainbow"\|"glitter"\|"twinkle"\|"flame", "colour": "#rrggbb", "size": cm, "planes": [plane ids], "origin": [x, y], "pts": [[t, x, y], ...], "end": t}`. `t` is lightd time (unix seconds), x/y are 0..1 over the plane, points are decimated to ~20 Hz and capped at 64 per stroke, and `end` is missing while the finger is down | On touch, ~20 times a second while touching |
-| `play.layers` | `{"anchor": lightd time the first loop started, "base": its length in s, "layers": [{"id", "name", "mode", "brush", "colour", "planes", "len", "muted", "events": [strokes]}]}`, up to 16 layers. Event times (`pts[i][0]`, `end`) are seconds after the anchor, wrapped into `0..len` | When a recording ends and on mute/rename/delete/clear |
+| `play.live` | Strokes in progress plus recently finished ones (up to 24; oldest released stroke evicted first): `{"mode": "sweeps"\|"ripples"\|"draw"\|"slice"\|"zoom"\|"grid"\|"lines", "brush": "rainbow"\|"glitter"\|"twinkle"\|"flame", "colour": "#rrggbb", "size": cm, "planes": [plane ids], "origin": [x, y], "pts": [samples], "end": t}`. `t` is lightd time (Unix seconds); `end` is omitted until release. Up to 64 samples per stroke at ~20 Hz | On touch, ~20 times a second while touching, and when expired strokes are pruned |
+| `play.layers` | `{"anchor": lightd time the first loop started, "base": its length in s, "colourCount": loops recorded since Clear all, "layers": [{"id", "name", "mode", "brush", "colour", "tint", "planes", "len", "muted", "events": [strokes]}]}`, up to 16 layers. Event times (`pts[i][0]`, `end`) are seconds after the anchor, wrapped into `[0, len)` without reordering samples across the seam | When a recording ends and on mute/rename/delete/clear |
 | `play.ping` | Scratch value for clock sync, as `wand.ping` | On load, then every 30 s |
 
-- **Modes.** Sweeps: a soft bar perpendicular to the finger's movement follows the finger (reverse the finger and the
-  bar reverses) and keeps travelling for a moment after release, in the colour picker's colour. Ripples: a tap is a
-  white ring from the touched point (360 cm/s, gone after 2 s); a swipe launches a ring from its start when the
-  finger lifts, coloured `hsv(angle / 2π)` (right = red, down = yellow-green; the pad shows the hue ring). Draw: each
-  point paints a splat of the brush size: rainbow (fades over 3 s), glitter (4 s), twinkle garden (8 s), flame (3 s).
-  Distances are in cm, so the pad stretches over each plane's full size and shapes stay round.
-- **Looper.** The first recording's length L (at least 0.25 s) sets the grid; later recordings snap to the nearest
-  L·2^k for k = -2..3 (L/4 to 8L). Every layer is stored relative to the same anchor and replays at
+- **Live retention.** The values API does not expire `play.live`; a `play.ping` write neither replaces nor refreshes
+  it. Lua ages effects from the original sample and release timestamps. The page normally prunes finished strokes
+  after 8 s; for Sweeps and Slice it keeps them longer when needed, using the targeted planes' dimensions at load.
+  A sweep can glide for at most 30 s; a slice held open on a large plane can take longer than 8 s to fade out.
+- **Samples.** A one-finger stroke uses `[t, x, y]`, with coordinates in 0..1 over the plane. Zoom and Grid are
+  touch-only; each two-finger gesture sends one stroke with `[t, cx, cy, scale, rot]` samples. `cx`/`cy` are the
+  centroid in the same coordinates, `scale` is the ratio to the initial finger separation (starts at 1), and
+  `rot` is the accumulated rotation in radians from the initial angle (starts at 0). Replay preserves both extras.
+- **Modes.** Distances on a plane are in cm. The pad shows instructions for the selected mode.
+  - **Sweeps:** A coloured bar crosses the finger's path. Flick to keep it gliding at release speed until the tail
+    leaves the plane; holding still before release makes it fade in about 0.45 s instead. Glides are capped at 30 s
+    and can be cut short when the loop repeats.
+  - **Ripples:** A tap launches a white ring (360 cm/s, gone after 2 s); a swipe launches a ring from its start,
+    coloured `hsv(angle / 2π)` (right = red, down = yellow-green).
+  - **Draw:** Paints a smooth, connected brush stroke tapered at the start and, after release, at the end. Brushes:
+    rainbow (3 s), glitter (4 s), twinkle (8 s), and flame (3 s).
+  - **Slice:** A swipe slashes the whole plane in white. The slash unzips into a widening Y with white edges and
+    the picked colour inside, then holds for about 2 s and fades out.
+  - **Zoom:** Spread or pinch two fingers to send white stars outward or inward around their centroid; twist to
+    spiral. Motion continues after release as the stars fade over about 3 s.
+  - **Grid:** Spread or pinch two fingers to change the white grid spacing, twist to rotate, and move both fingers
+    to pan. After release the grid keeps moving and fades over about 3 s.
+  - **Lines:** A swipe sends a train of parallel white lines perpendicular to the swipe, travelling in its direction.
+    Swipes overlap additively; each train lasts about 4 s and fades in its last second.
+- **Looper.** The first recording starts on press and its length L (at least 0.25 s) sets the grid. With loops
+  already present, Record arms a countdown to the next `anchor + k·L` boundary. Press again while waiting to
+  cancel; once recording starts, press again to stop. Samples from a gesture already held down count from the
+  boundary onward. The duration snaps to the nearest L·2^k for k = -2..3 (L/4 to 8L). Every layer is stored
+  relative to the same anchor and replays at
   `(t - anchor) mod len`, so the layers stay lined up and keep playing if the iPad sleeps or the page reloads (the
   page re-reads `play.layers`). A layer keeps the planes it was recorded on; the plane chips set the planes for live
   input and the next recording.
+- **Loop appearance.** The layer's `tint` is a CSS hex colour from the fixed 16-colour `LOOP_COLOURS` palette,
+  repeated in recording order; Clear all resets the sequence. It colours the waveform, row highlight, and ghost
+  trails, not the lights (which use the stroke's own colour). The waveform sums recorded movement into 64 time
+  buckets, including pinch and rotation, and scales the bars to the peak. Buckets with no movement stay blank.
+  Tap a row to toggle its page-local selection;
+  long-press its name to rename it. The selected loop shows its replay trail; Show all trails (on by default) also
+  shows other unmuted loops. Clear all asks for confirmation.
 - **Taking over.** The first touch on a plane remembers its plane run (`GET /planes/<id>` `.run`, also kept in the
   page's localStorage) and starts `{"plane": id, "pattern": "play", "params": {"slot": id}}`. While Play holds a plane,
   its unpainted LEDs are black.
 - **Giving back.** When `play.layers` is empty and nothing has been touched for 20 s (`RELEASE_AFTER_MS` in
   `js/play-loop.js`), the page deletes its `play` plane runs and re-posts each plane's remembered run; planes that had
-  none drop out, so the strip runs under them show again. Done (outside kiosk mode) does the same right away, after
+  none drop out, so the strip runs under them show again. If a live sweep or slice is still running at 20 s, the page
+  gives the planes back when it finishes, without another 20 s delay. Done (outside kiosk mode) gives them back right away, after
   clearing the loops. Runs from unsaved editor code can't be re-posted: those planes are left empty and the page says
   so. A run someone started on the plane in the meantime is left alone.
 - A lightd restart clears the values, so leftover `play` runs draw nothing until the page loads and gives the planes

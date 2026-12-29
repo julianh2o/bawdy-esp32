@@ -15,7 +15,7 @@
   <meta name="format-detection" content="telephone=no">
   <title>Play</title>
   <link rel="stylesheet" href="/css/dashboard.css?v=1">
-  <link rel="stylesheet" href="/css/play.css?v=1">
+  <link rel="stylesheet" href="/css/play.css?v=2">
   <link rel="stylesheet" href="/css/nav.css?v=1">
 </head>
 <body class="play-page">
@@ -37,7 +37,8 @@
       <section class="card looper" aria-label="Looper">
         <div class="looper-head">
           <button type="button" id="record" class="record" aria-pressed="false" disabled>Record</button>
-          <button type="button" id="clear" class="small" disabled>Clear all</button>
+          <label class="trails-switch"><input type="checkbox" role="switch" id="show-trails" checked> Show all trails</label>
+          <button type="button" id="clear" class="danger small" disabled>Clear all</button>
         </div>
         <div id="layers" class="layers">No loops yet</div>
       </section>
@@ -48,6 +49,10 @@
           <button type="button" data-mode="sweeps" aria-pressed="true">Sweeps</button>
           <button type="button" data-mode="ripples" aria-pressed="false">Ripples</button>
           <button type="button" data-mode="draw" aria-pressed="false">Draw</button>
+          <button type="button" data-mode="slice" aria-pressed="false">Slice</button>
+          <button type="button" data-mode="zoom" aria-pressed="false">Zoom</button>
+          <button type="button" data-mode="grid" aria-pressed="false">Grid</button>
+          <button type="button" data-mode="lines" aria-pressed="false">Lines</button>
         </div>
       </section>
 
@@ -57,7 +62,7 @@
       </section>
 
       <section class="card settings" aria-label="Settings">
-        <label id="colour-setting" class="setting">Sweep colour <input type="color" id="colour" value="#ff4080"></label>
+        <label id="colour-setting" class="setting"><span id="colour-label">Sweep colour</span> <input type="color" id="colour" value="#ff4080"></label>
         <label id="size-setting" class="setting" hidden>Brush size
           <input type="range" id="size" min="10" max="150" step="5" value="45"></label>
       </section>
@@ -66,17 +71,30 @@
       <button type="button" id="done" class="done" disabled>Done</button>
     </aside>
 
-    <div id="pad" class="pad" data-mode="sweeps" aria-label="Touch pad">
-      <canvas id="trails" class="trails" aria-hidden="true"></canvas>
-      <div id="brushes" class="brushes" role="group" aria-label="Brush" hidden>
-        <button type="button" data-brush="rainbow" aria-pressed="true">Rainbow</button>
-        <button type="button" data-brush="glitter" aria-pressed="false">Glitter</button>
-        <button type="button" data-brush="twinkle" aria-pressed="false">Twinkle</button>
-        <button type="button" data-brush="flame" aria-pressed="false">Flame</button>
+    <section class="pad-area" aria-label="Play surface">
+      <p id="mode-description" class="mode-description" aria-live="polite">Drag to push a bar of colour across the wall. Flick and let go to send it gliding.</p>
+      <div id="pad" class="pad" data-mode="sweeps" role="group" aria-label="Touch pad" aria-describedby="mode-description">
+        <canvas id="trails" class="trails" aria-hidden="true"></canvas>
+        <div id="record-countdown" class="record-countdown" role="status" hidden></div>
+        <div id="brushes" class="brushes" role="group" aria-label="Brush" hidden>
+          <button type="button" data-brush="rainbow" aria-pressed="true">Rainbow</button>
+          <button type="button" data-brush="glitter" aria-pressed="false">Glitter</button>
+          <button type="button" data-brush="twinkle" aria-pressed="false">Twinkle</button>
+          <button type="button" data-brush="flame" aria-pressed="false">Flame</button>
+        </div>
       </div>
-    </div>
+    </section>
   </main>
 
-  <script type="module" src="/js/play.js?v=1"></script>
+  <dialog id="clear-dialog" class="clear-dialog" aria-labelledby="clear-title">
+    <form method="dialog">
+      <h2 id="clear-title"></h2>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" autofocus>Cancel</button>
+        <button type="submit" value="clear" class="danger">Clear all</button>
+      </div>
+    </form>
+  </dialog>
+  <script type="module" src="/js/play.js?v=3"></script>
 </body>
 </html>
