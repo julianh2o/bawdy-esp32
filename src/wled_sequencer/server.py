@@ -1,7 +1,7 @@
-"""Web UI server: the dashboard (/), pattern editor (/interface), setup page (/config), log (/logs) and magic wand
-(/wand) as static files, plus /engine/* proxied to lightd, the dashboard API (/api/dashboard, see dashboard.py),
-the pattern assistant (/api/assistant, see assistant.py) and the Lua pattern guide as markdown (/docs, see
-pattern_docs.py)."""
+"""Web UI server: the dashboard (/), pattern editor (/interface), setup page (/config), log (/logs), magic wand
+(/wand) and Play touch pad (/play, /play?kiosk) as static files, plus /engine/* proxied to lightd, the dashboard API
+(/api/dashboard, see dashboard.py), the pattern assistant (/api/assistant, see assistant.py) and the Lua pattern
+guide as markdown (/docs, see pattern_docs.py)."""
 
 from __future__ import annotations
 import json
@@ -305,6 +305,8 @@ class SequencerHandler(BaseHTTPRequestHandler):
             target = static_dir / "planes.html"  # 2D LED maps: place LEDs over a photo, try 2D shaders on them
         elif path == "/wand":
             target = static_dir / "wand.html"  # magic wand: phone motion launches shockwaves along strips
+        elif path == "/play":
+            target = static_dir / "play.html"  # touch pad + looper on the planes (/play?kiosk for a kiosk iPad)
         else:
             rel = path.lstrip("/")
             target = static_dir / rel

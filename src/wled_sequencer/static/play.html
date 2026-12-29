@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#202145">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Play">
+  <meta name="format-detection" content="telephone=no">
+  <title>Play</title>
+  <link rel="stylesheet" href="/css/dashboard.css?v=1">
+  <link rel="stylesheet" href="/css/play.css?v=1">
+  <link rel="stylesheet" href="/css/nav.css?v=1">
+</head>
+<body class="play-page">
+  <header class="top">
+    <span class="petal" aria-hidden="true">✿</span>
+    <h1 class="vh">Play</h1>
+    <nav class="pagenav" aria-label="Pages">
+      <a class="pg" href="/">Controls</a>
+      <a class="pg" href="/interface">Lights</a>
+      <a class="pg" href="/planes">Planes</a>
+      <a class="pg" href="/wand">Wand</a>
+      <a class="pg" href="/play" aria-current="page">Play</a>
+    </nav>
+    <script>document.querySelector('.pagenav [aria-current]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });</script>
+  </header>
+
+  <main class="play">
+    <aside class="controls">
+      <section class="card looper" aria-label="Looper">
+        <div class="looper-head">
+          <button type="button" id="record" class="record" aria-pressed="false" disabled>Record</button>
+          <button type="button" id="clear" class="small" disabled>Clear all</button>
+        </div>
+        <div id="layers" class="layers">No loops yet</div>
+      </section>
+
+      <section class="card" aria-label="Mode">
+        <h2>Mode</h2>
+        <div class="modes">
+          <button type="button" data-mode="sweeps" aria-pressed="true">Sweeps</button>
+          <button type="button" data-mode="ripples" aria-pressed="false">Ripples</button>
+          <button type="button" data-mode="draw" aria-pressed="false">Draw</button>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Planes">
+        <h2>Planes</h2>
+        <div id="planes" class="plane-chips">Loading…</div>
+      </section>
+
+      <section class="card settings" aria-label="Settings">
+        <label id="colour-setting" class="setting">Sweep colour <input type="color" id="colour" value="#ff4080"></label>
+        <label id="size-setting" class="setting" hidden>Brush size
+          <input type="range" id="size" min="10" max="150" step="5" value="45"></label>
+      </section>
+
+      <div id="message" class="message" role="status" aria-live="polite" hidden></div>
+      <button type="button" id="done" class="done" disabled>Done</button>
+    </aside>
+
+    <div id="pad" class="pad" data-mode="sweeps" aria-label="Touch pad">
+      <canvas id="trails" class="trails" aria-hidden="true"></canvas>
+      <div id="brushes" class="brushes" role="group" aria-label="Brush" hidden>
+        <button type="button" data-brush="rainbow" aria-pressed="true">Rainbow</button>
+        <button type="button" data-brush="glitter" aria-pressed="false">Glitter</button>
+        <button type="button" data-brush="twinkle" aria-pressed="false">Twinkle</button>
+        <button type="button" data-brush="flame" aria-pressed="false">Flame</button>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="/js/play.js?v=1"></script>
+</body>
+</html>

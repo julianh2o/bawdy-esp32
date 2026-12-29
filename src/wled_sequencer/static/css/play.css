@@ -1,0 +1,142 @@
+/**
+ * Play (/play): looper + mode column on the left, touch pad on the right ~2/3. /play?kiosk hides the page pills and
+ * fills the screen for a kiosk iPad. Uses dashboard.css's palette.
+ */
+
+body.play-page {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  overscroll-behavior: none;
+}
+
+main.play {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) 2fr;
+  gap: 10px;
+  padding: 10px max(10px, env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+}
+
+/* left column */
+.controls {
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 10px;
+}
+.card h2 { margin: 0 0 6px; font-size: 12px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+
+.controls button {
+  font: inherit;
+  font-size: 14px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  min-height: 40px;
+  padding: 0 12px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.controls button[aria-pressed="true"] { background: var(--iris); border-color: var(--iris); color: #fff; }
+.controls button:disabled { opacity: 0.5; cursor: default; }
+.controls button.small { min-height: 32px; font-size: 12px; }
+
+.looper-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.record { flex: 1; font-weight: 650; }
+.controls .record { background: #d4304e; border-color: #d4304e; color: #fff; }
+.controls .record.recording { animation: rec-pulse 1s ease-in-out infinite; }
+@keyframes rec-pulse { 50% { box-shadow: 0 0 0 6px rgba(212, 48, 78, 0.35); background: #ff4d6d; } }
+
+.layers { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
+.layer { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: auto auto; gap: 4px 6px; align-items: center; color: var(--text); }
+.layer.muted { opacity: 0.55; }
+.layer .layer-name { grid-column: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; background: none; border: none; padding: 0 2px; min-height: 30px; }
+.layer input.layer-name { font: inherit; border: 1px solid var(--iris); border-radius: 6px; background: var(--surface); color: var(--text); -webkit-user-select: text; user-select: text; }
+.layer button { min-height: 30px; font-size: 12px; padding: 0 8px; }
+.timeline { grid-column: 1 / -1; grid-row: 2; position: relative; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
+.playhead { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px; background: var(--iris); border-radius: 2px; }
+
+.modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.plane-chips { display: flex; flex-wrap: wrap; gap: 6px; font-size: 13px; color: var(--muted); }
+.plane-chips button { min-height: 36px; font-size: 13px; border-radius: 999px; }
+
+.settings { display: flex; flex-direction: column; gap: 8px; }
+.settings:not(:has(.setting:not([hidden]))) { display: none; }
+.setting { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 14px; }
+.setting[hidden] { display: none; }
+.setting input[type="color"] { width: 56px; height: 36px; border: none; background: none; padding: 0; }
+.setting input[type="range"] { flex: 1; max-width: 60%; }
+
+.message { font-size: 13px; padding: 8px 10px; border-radius: 10px; background: var(--iris-soft); color: var(--text); }
+.message.error { background: var(--err-soft); color: var(--err); }
+.message[hidden] { display: none; }
+.controls .done { margin-top: auto; }
+
+/* touch pad */
+.pad {
+  position: relative;
+  min-height: 0;
+  border-radius: 18px;
+  background: radial-gradient(circle at 50% 40%, #1d1830, #0b0910 75%);
+  border: 1px solid #2c2340;
+  overflow: hidden;
+  touch-action: none;
+  cursor: crosshair;
+}
+.trails { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+.brushes {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 92px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+}
+.brushes[hidden] { display: none; }
+.brushes button {
+  font: inherit;
+  font-size: 12px;
+  min-height: 48px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.06);
+  color: #ddd2f0;
+  touch-action: manipulation;
+}
+.brushes button[aria-pressed="true"] { background: var(--iris); border-color: var(--iris); color: #fff; }
+
+/* kiosk: no page chrome, no scrolling or zoom, the whole screen is the app */
+html.kiosk, html.kiosk body { overflow: hidden; position: fixed; inset: 0; }
+html.kiosk header.top { display: none; }
+html.kiosk main.play { padding-top: max(10px, env(safe-area-inset-top)); }
+
+@media (max-width: 700px) {
+  main.play { grid-template-columns: 1fr; grid-template-rows: auto minmax(260px, 1fr); }
+  .controls { max-height: 45vh; }
+}

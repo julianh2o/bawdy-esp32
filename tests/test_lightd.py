@@ -236,10 +236,15 @@ class TestLua(unittest.TestCase):
     def test_builtin_patterns_compile_and_render(self):
         lib = PatternLibrary(REPO / "patterns", None, REPO / "patterns" / "examples")
         names = lib.names()
-        # Only the built-ins scenes use stay in the library; the rest are examples now.
-        self.assertEqual(names, ["rainbow", "solid", "twinkle", "wand", "white"])
+        # Only the built-ins scenes use stay in the library (plus the wand and play pages' patterns).
+        self.assertEqual(names, ["play", "rainbow", "solid", "twinkle", "wand", "white"])
         for name in names:
-            data = Pattern(lib.source(name)).render(50, 1.5)
+            p = Pattern(lib.source(name))
+            if name == "play":  # plane-only: renders through a plane map
+                p.set_plane_coords("c", [i / 49 for i in range(50)], [0.5] * 50)
+                data = p.render_plane("c", 50, 1.5)
+            else:
+                data = p.render(50, 1.5)
             self.assertEqual(len(data), 150, name)
         examples = lib.examples()
         self.assertEqual([e["name"] for e in examples], ["breathe", "chase", "fire", "gradient", "rainbow", "scanner",

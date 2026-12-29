@@ -217,6 +217,48 @@ curl -X POST $API/runs -d '{"targets": ["wled_01/1"], "pattern": "wand"}'
 curl -X PUT $API/values/wand.waves -d "{\"value\": [{\"t0\": $(date +%s.%N), \"dir\": 1, \"speed\": 1, \"hue\": 0.8, \"chaos\": 0, \"seed\": 1}]}"
 ```
 
+## Play mode (`/play`)
+
+The web UI's `/play` page is a touch pad for the planes, with a looper. `/play?kiosk` (any value) is the same page as
+a full-screen web app for a kiosk iPad: no page pills or links, no scrolling, zoom or text selection, and a screen
+wake lock where the browser has one. The left column has the looper card (Record, the layers with a playhead each,
+mute/rename/delete, Clear all), the modes, the plane chips and the mode settings; the pad takes the right two
+thirds. It needs no endpoint of its own: the page sends gestures, and lightd draws them with the built-in plane
+pattern `play`, one plane run per selected plane with the plane id in the run param `slot`.
+
+| Key | Value | Written |
+|-----|-------|---------|
+| `play.live` | Strokes in progress plus recently finished ones (up to 24, oldest dropped): `{"mode": "sweeps"\|"ripples"\|"draw", "brush": "rainbow"\|"glitter"\|"twinkle"\|"flame", "colour": "#rrggbb", "size": cm, "planes": [plane ids], "origin": [x, y], "pts": [[t, x, y], ...], "end": t}`. `t` is lightd time (unix seconds), x/y are 0..1 over the plane, points are decimated to ~20 Hz and capped at 64 per stroke, and `end` is missing while the finger is down | On touch, ~20 times a second while touching |
+| `play.layers` | `{"anchor": lightd time the first loop started, "base": its length in s, "layers": [{"id", "name", "mode", "brush", "colour", "planes", "len", "muted", "events": [strokes]}]}`, up to 16 layers. Event times (`pts[i][0]`, `end`) are seconds after the anchor, wrapped into `0..len` | When a recording ends and on mute/rename/delete/clear |
+| `play.ping` | Scratch value for clock sync, as `wand.ping` | On load, then every 30 s |
+
+- **Modes.** Sweeps: a soft bar perpendicular to the finger's movement follows the finger (reverse the finger and the
+  bar reverses) and keeps travelling for a moment after release, in the colour picker's colour. Ripples: a tap is a
+  white ring from the touched point (360 cm/s, gone after 2 s); a swipe launches a ring from its start when the
+  finger lifts, coloured `hsv(angle / 2π)` (right = red, down = yellow-green; the pad shows the hue ring). Draw: each
+  point paints a splat of the brush size: rainbow (fades over 3 s), glitter (4 s), twinkle garden (8 s), flame (3 s).
+  Distances are in cm, so the pad stretches over each plane's full size and shapes stay round.
+- **Looper.** The first recording's length L (at least 0.25 s) sets the grid; later recordings snap to the nearest
+  L·2^k for k = -2..3 (L/4 to 8L). Every layer is stored relative to the same anchor and replays at
+  `(t - anchor) mod len`, so the layers stay lined up and keep playing if the iPad sleeps or the page reloads (the
+  page re-reads `play.layers`). A layer keeps the planes it was recorded on; the plane chips set the planes for live
+  input and the next recording.
+- **Taking over.** The first touch on a plane remembers its plane run (`GET /planes/<id>` `.run`, also kept in the
+  page's localStorage) and starts `{"plane": id, "pattern": "play", "params": {"slot": id}}`. While Play holds a plane,
+  its unpainted LEDs are black.
+- **Giving back.** When `play.layers` is empty and nothing has been touched for 20 s (`RELEASE_AFTER_MS` in
+  `js/play-loop.js`), the page deletes its `play` plane runs and re-posts each plane's remembered run; planes that had
+  none drop out, so the strip runs under them show again. Done (outside kiosk mode) does the same right away, after
+  clearing the loops. Runs from unsaved editor code can't be re-posted: those planes are left empty and the page says
+  so. A run someone started on the plane in the meantime is left alone.
+- A lightd restart clears the values, so leftover `play` runs draw nothing until the page loads and gives the planes
+  back.
+
+```sh
+curl -X POST $API/runs -d '{"plane": "laser-wall", "pattern": "play", "params": {"slot": "laser-wall"}}'
+curl -X PUT $API/values/play.live -d "{\"value\": [{\"mode\": \"ripples\", \"planes\": [\"laser-wall\"], \"pts\": [[$(date +%s.%N), 0.5, 0.5]], \"end\": $(date +%s.%N)}]}"
+```
+
 ## Planes (`/planes`): 2D LED maps
 
 A **plane** is a flat surface (a wall, the garage door) with a size in cm. Its items place LEDs on it, so a pattern
