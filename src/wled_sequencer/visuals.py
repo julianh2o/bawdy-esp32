@@ -1,4 +1,4 @@
-"""Server-side proxy for telemeter's visuals launcher (Cantrip / NYE / Plex Visuals on the living-room TV).
+"""Server-side proxy for telemeter's visuals launcher (Cantrip / NYE / peachcore / Plex Visuals on the living-room TV).
 
 Same TELEMETER_URL / TELEMETER_TOKEN as the music card; the token never reaches the browser.
 """
@@ -7,7 +7,7 @@ from wled_sequencer.music import Music, MusicError
 VisualsError = MusicError  # same {message, code} error shape on the wire
 
 LAUNCH_TIMEOUT = 75  # s: telemeter's launch sequence takes up to ~60 s (cold Sunshine + TV wake + stream check)
-KINDS = ("cantrip", "nye", "plex")
+KINDS = ("cantrip", "nye", "plex", "peachcore")
 
 
 class Visuals(Music):
@@ -42,4 +42,5 @@ class Visuals(Music):
                 "busy": state.get("busy"),
                 "tv": {"on": bool(tv.get("on")), "reachable": bool(tv.get("reachable"))},
                 "streaming": bool(stream.get("busy")),
-                "plex_error": state.get("plex_error")}
+                "plex_error": state.get("plex_error"),
+                "peachcore_error": state.get("peachcore_error")}

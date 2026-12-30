@@ -11,12 +11,15 @@ STATE = {
     "items": [{"kind": "cantrip", "id": "cantrip", "title": "Cantrip"},
               {"kind": "nye", "id": "nye", "title": "NYE countdown"},
               {"kind": "plex", "id": "29891", "title": "Ink In Water", "duration_min": 60,
-               "thumb": "/library/metadata/29891/thumb/1"}],
+               "thumb": "/library/metadata/29891/thumb/1"},
+              {"kind": "peachcore", "id": "saenger", "title": "saenger"},
+              {"kind": "peachcore", "id": "jellyfish", "title": "jellyfish"}],
     "active": {"kind": "cantrip", "id": "cantrip", "title": "Cantrip", "since": "2026-12-27T10:00:00Z"},
     "busy": None,
     "tv": {"reachable": True, "on": True, "app": "com.limelight.webos", "power": "Active"},
     "stream": {"sunshine": True, "busy": True},
     "plex_error": None,
+    "peachcore_error": "Couldn't list peachcore's graphs (needs the shop account on screen).",
 }
 
 
@@ -46,8 +49,11 @@ class TestVisualsProxy(VisualsProxyBase):
         status, body = self.req("GET", "/api/dashboard/visuals")
         self.assertEqual(status, 200)
         self.assertEqual(self.calls[0][:3], ("GET", "/visuals", f"Bearer {TOKEN}"))
-        self.assertEqual([i["id"] for i in body["items"]], ["cantrip", "nye", "29891"])
+        self.assertEqual([i["id"] for i in body["items"]], ["cantrip", "nye", "29891", "saenger", "jellyfish"])
         self.assertEqual(body["items"][2], {"kind": "plex", "id": "29891", "title": "Ink In Water", "duration_min": 60})
+        self.assertEqual(body["items"][3], {"kind": "peachcore", "id": "saenger", "title": "saenger",
+                                            "duration_min": None})
+        self.assertIn("peachcore", body["peachcore_error"])
         self.assertEqual(body["active"]["title"], "Cantrip")
         self.assertEqual(body["tv"], {"on": True, "reachable": True})
         self.assertTrue(body["streaming"])
@@ -64,6 +70,12 @@ class TestVisualsProxy(VisualsProxyBase):
         self.assertFalse(body["streaming"])
         self.assertEqual([(m, p, b) for m, p, _, b in self.calls],
                          [("POST", "/visuals/launch", {"kind": "plex", "id": "29891"}), ("POST", "/visuals/stop", {})])
+
+    def test_peachcore_launch_passes_validation(self) -> None:
+        status, _ = self.req("POST", "/api/dashboard/visuals/launch", {"kind": "peachcore", "id": "saenger"})
+        self.assertEqual(status, 200)
+        self.assertEqual([(m, p, b) for m, p, _, b in self.calls],
+                         [("POST", "/visuals/launch", {"kind": "peachcore", "id": "saenger"})])
 
     def test_bad_launch_never_reaches_upstream(self) -> None:
         for bad in ({"kind": "vlc", "id": "x"}, {"kind": "plex"}, {"kind": "plex", "id": 5}, {"kind": "plex", "id": ""},
