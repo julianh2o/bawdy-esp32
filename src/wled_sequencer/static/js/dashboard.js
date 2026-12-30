@@ -142,14 +142,18 @@
     pinning_mic: "Picking the mic…", starting_cantrip: "Starting Cantrip…", starting_nye: "Starting the countdown…",
     waking_tv: "Waking the TV…", starting_stream: "Starting Moonlight on the TV…", waiting_for_stream: "Waiting for the stream…",
     ending_stream: "Ending the stream…", closing_kiosks: "Closing demeter's screens…", starting_plex: "Opening Plex on the TV…",
-    waiting_for_plex: "Waiting for Plex…", resetting_tv: "Resetting the TV…" };
-  const vis = { enabled: false, pending: false, fastPoll: 0, itemsKey: "", plexWarned: false, last: null };
+    waiting_for_plex: "Waiting for Plex…", resetting_tv: "Resetting the TV…",
+    starting_peachcore: "Starting peachcore on demeter…", loading_peachcore: "Loading the pattern in peachcore…",
+    closing_peachcore: "Closing peachcore…" };
+  const VIS_GROUPS = { plex: "Plex Visuals", peachcore: "peachcore" };
+  const vis = { enabled: false, pending: false, fastPoll: 0, itemsKey: "", plexWarned: false, peachWarned: false, last: null };
 
   function visStatus(s) {
     if (s.busy) return [VIS_BUSY[s.busy] || "Working…", false];
     if (vis.pending) return ["Starting…", false];
     const a = s.active;
     if (a && (a.kind === "cantrip" || a.kind === "nye")) return [`Streaming ${a.title} from demeter`, true];
+    if (a && a.kind === "peachcore") return [`Streaming ${a.title} (peachcore) from demeter`, true];
     if (a) return [`Playing ${a.title} on the TV`, true];
     if (!s.tv || !s.tv.on) return ["TV is off (Play turns it on)", false];
     return ["Nothing playing", false];
@@ -164,14 +168,19 @@
       vis.itemsKey = key;
       const want = sel.value || localStorage.getItem(VIS_KEY) || "";
       sel.textContent = "";
-      let group = null;
+      const groups = {};
       for (const it of items) {
         const opt = document.createElement("option");
         opt.value = `${it.kind}:${it.id}`;
         opt.textContent = it.title;
-        if (it.kind === "plex") {
-          if (!group) { group = document.createElement("optgroup"); group.label = "Plex Visuals"; sel.appendChild(group); }
-          group.appendChild(opt);
+        const label = VIS_GROUPS[it.kind];
+        if (label) {
+          if (!groups[it.kind]) {
+            groups[it.kind] = document.createElement("optgroup");
+            groups[it.kind].label = label;
+            sel.appendChild(groups[it.kind]);
+          }
+          groups[it.kind].appendChild(opt);
         } else sel.appendChild(opt);
       }
       if (want && [...sel.options].some((o) => o.value === want)) sel.value = want;
@@ -185,6 +194,7 @@
     $("visuals-stop").disabled = working;
     $("visuals-play").classList.toggle("busy", working);
     if (s.plex_error && !vis.plexWarned) { vis.plexWarned = true; toast(s.plex_error, true); }
+    if (s.peachcore_error && !vis.peachWarned) { vis.peachWarned = true; toast(s.peachcore_error, true); }
   }
 
   async function visualsRefresh(force = false) {
