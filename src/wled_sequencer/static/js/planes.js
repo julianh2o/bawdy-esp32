@@ -60,6 +60,21 @@ function plane(x, y, t, p, n)
   local k = 0.5 + 0.5 * math.cos((r - t * p.speed) / p.gap * 6.2832)
   return hsv(r / p.gap * 0.1, 0.8, k * k)
 end`,
+  "diagonal rainbow": `-- Rainbow bands sliding across the plane at an angle, with a glint riding each band.
+-- Measured in cm, so the angle is true even on a long, flat wall.
+params = { speed = { default = 50, min = 0, max = 300, label = "cm per second" },
+           span = { default = 250, min = 20, max = 1500, label = "rainbow length (cm)" },
+           angle = { default = 60, min = 0, max = 360, label = "angle (degrees)" },
+           glints = { default = 3, min = 0, max = 12, label = "glints per rainbow" },
+           sheen = { default = 0.6, min = 0, max = 1 } }
+function plane(x, y, t, p, n)
+  local a = math.rad(p.angle)
+  local u = x * p.width * math.cos(a) + y * p.height * math.sin(a)
+  local ph = (u - t * p.speed) / p.span
+  local g = 0.5 + 0.5 * math.cos(ph * 6.2832 * math.floor(p.glints + 0.5))
+  local v = (1 - p.sheen) * 0.8 + p.sheen * (0.2 + 0.8 * g * g * g)
+  return hsv(ph % 1, 1 - 0.35 * p.sheen * g ^ 16, v)
+end`,
   "checkerboard": `-- Cells in cm: a misplaced LED shows up as the wrong colour in its cell
 params = { cell = { default = 20, min = 2, max = 200, label = "cell size (cm)" } }
 function plane(x, y, t, p, n)

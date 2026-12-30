@@ -720,3 +720,24 @@ class TestPlaneScenes(PlanesApiTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EditorExamplesTest(unittest.TestCase):
+    """Every shader in the planes editor's example menu compiles and renders in the real engine."""
+
+    def test_examples_render(self):
+        import pathlib
+        import re
+        js = (pathlib.Path(__file__).resolve().parents[1] / "src/wled_sequencer/static/js/planes.js").read_text()
+        block = js[js.index("const EXAMPLES = {"):]
+        block = block[: block.index("\n};\n")]
+        examples = dict(re.findall(r'^  "([^"]+)": `(.*?)`,?$', block, re.S | re.M))
+        self.assertIn("diagonal rainbow", examples)
+        self.assertGreaterEqual(len(examples), 7)
+        xs = [i / 9 for i in range(10)]
+        for name, source in examples.items():
+            with self.subTest(example=name):
+                pat = Pattern(source.replace("\\`", "`"))
+                pat.set_plane_coords("k", xs, xs[::-1])
+                frames = {pat.render_plane("k", 10, t, width=600.0, height=300.0) for t in (0.0, 1.3)}
+                self.assertTrue(all(len(f) == 30 for f in frames))
