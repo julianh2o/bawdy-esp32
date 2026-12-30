@@ -187,6 +187,16 @@ class TestModels(unittest.TestCase):
         w = warnings(CFG, segs((0, 270), (300, 540), (540, 810)))  # gap at the start of output 2
         self.assertIn("set segment 1's Start to 270", w[1][0])
 
+        # One strand split over back-to-back outputs is one segment spanning them: fine.
+        self.assertEqual(warnings(CFG, segs((0, 810))), [[]])
+        self.assertEqual(warnings(CFG, segs((0, 270), (270, 810))), [[], []])
+        (msg,) = warnings(CFG, segs((0, 900)))[0]  # ...but not past the last chained output
+        self.assertIn("set segment 0's Stop to 810", msg)
+        # Outputs with a hole between them don't chain.
+        holey = {"hw": {"led": {"ins": [{"start": 0, "len": 270, "pin": [5]}, {"start": 300, "len": 270, "pin": [4]}]}}}
+        (msg,) = warnings(holey, segs((0, 570)))[0]
+        self.assertIn("set segment 0's Stop to 270", msg)
+
     def test_info_and_mac(self):
         info = info_from_json(INFO)
         self.assertEqual((info.name, info.led_count), ("Stage left", 810))
