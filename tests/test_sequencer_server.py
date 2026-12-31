@@ -208,6 +208,16 @@ class TestWebServer(unittest.TestCase):
             self.assertIn('<link rel="icon" type="image/svg+xml" href="/favicon.svg">', html, path)
             self.assertIn('<link rel="manifest" href="/manifest.webmanifest">', html, path)
 
+    def test_play_installs_as_its_own_kiosk_app(self) -> None:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.app.port}/play.webmanifest", timeout=5) as resp:
+            self.assertEqual(resp.headers.get_content_type(), "application/manifest+json")
+            manifest = json.loads(resp.read())
+        self.assertEqual((manifest["id"], manifest["start_url"], manifest["scope"]), ("/play", "/play?kiosk", "/play"))
+        self.assertEqual(manifest["display"], "fullscreen")
+        status, html = self.get("/play")
+        self.assertEqual(status, 200)
+        self.assertIn('<link rel="manifest" href="/play.webmanifest">', html)
+
     def test_no_traversal_or_unknown_files(self) -> None:
         self.assertEqual(self.get("/index.html")[0], 404)
         self.assertIn(self.get("/../server.py")[0], (403, 404))

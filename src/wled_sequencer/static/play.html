@@ -6,7 +6,7 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="manifest" href="/play.webmanifest">
   <meta name="theme-color" content="#202145">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
@@ -15,7 +15,7 @@
   <meta name="format-detection" content="telephone=no">
   <title>Play</title>
   <link rel="stylesheet" href="/css/dashboard.css?v=1">
-  <link rel="stylesheet" href="/css/play.css?v=2">
+  <link rel="stylesheet" href="/css/play.css?v=3">
   <link rel="stylesheet" href="/css/nav.css?v=1">
 </head>
 <body class="play-page">
@@ -34,13 +34,29 @@
 
   <main class="play">
     <aside class="controls">
+      <section class="card planes-card" aria-label="Planes">
+        <div class="plane-picker">
+          <button type="button" id="planes-toggle" class="planes-toggle" aria-haspopup="true" aria-expanded="false" aria-controls="planes">Loading…</button>
+          <div id="planes" class="plane-menu" role="group" aria-label="Planes" hidden></div>
+        </div>
+      </section>
+
       <section class="card looper" aria-label="Looper">
         <div class="looper-head">
           <button type="button" id="record" class="record" aria-pressed="false" disabled>Record</button>
-          <label class="trails-switch"><input type="checkbox" role="switch" id="show-trails" checked> Show all trails</label>
           <button type="button" id="clear" class="danger small" disabled>Clear all</button>
         </div>
+        <div class="looper-switches">
+          <label class="trails-switch"><input type="checkbox" role="switch" id="beat-grid"> Use 8-beat grid</label>
+          <label class="trails-switch"><input type="checkbox" role="switch" id="show-trails" checked> Show all trails</label>
+        </div>
         <div id="layers" class="layers">No loops yet</div>
+        <div class="pattern-bar">
+          <button type="button" id="save-pattern" class="small" disabled>Save</button>
+          <select id="load-pattern" class="load-pattern" aria-label="Load pattern" disabled>
+            <option value="">Load pattern</option>
+          </select>
+        </div>
       </section>
 
       <section class="card" aria-label="Mode">
@@ -56,11 +72,6 @@
         </div>
       </section>
 
-      <section class="card" aria-label="Planes">
-        <h2>Planes</h2>
-        <div id="planes" class="plane-chips">Loading…</div>
-      </section>
-
       <section class="card settings" aria-label="Settings">
         <label id="colour-setting" class="setting"><span id="colour-label">Sweep colour</span> <input type="color" id="colour" value="#ff4080"></label>
         <label id="size-setting" class="setting" hidden>Brush size
@@ -72,6 +83,14 @@
     </aside>
 
     <section class="pad-area" aria-label="Play surface">
+      <div id="beatgrid" class="beatgrid" hidden>
+        <button type="button" id="beat-earlier" class="beat-nudge" aria-label="Move the beat grid one beat earlier" title="One beat earlier"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="beat-track">
+          <canvas id="beat-canvas" class="beat-canvas" aria-hidden="true"></canvas>
+          <span id="bpm" class="bpm" role="status">-- BPM</span>
+        </div>
+        <button type="button" id="beat-later" class="beat-nudge" aria-label="Move the beat grid one beat later" title="One beat later"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </div>
       <p id="mode-description" class="mode-description" aria-live="polite">Drag to push a bar of colour across the wall. Flick and let go to send it gliding.</p>
       <div id="pad" class="pad" data-mode="sweeps" role="group" aria-label="Touch pad" aria-describedby="mode-description">
         <canvas id="trails" class="trails" aria-hidden="true"></canvas>
@@ -91,10 +110,22 @@
       <h2 id="clear-title"></h2>
       <div class="dialog-actions">
         <button type="submit" value="cancel" autofocus>Cancel</button>
-        <button type="submit" value="clear" class="danger">Clear all</button>
+        <button type="submit" value="clear" id="confirm-ok" class="danger">Clear all</button>
       </div>
     </form>
   </dialog>
-  <script type="module" src="/js/play.js?v=3"></script>
+
+  <dialog id="save-dialog" class="clear-dialog save-dialog" aria-labelledby="save-title">
+    <form method="dialog" id="save-form">
+      <h2 id="save-title">Save pattern</h2>
+      <label class="field">Your name <input id="save-author" name="author" maxlength="64" autocomplete="name" required></label>
+      <label class="field">Pattern name <input id="save-name" name="name" maxlength="64" autocomplete="off" required></label>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" formnovalidate>Cancel</button>
+        <button type="submit" value="save" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+  <script type="module" src="/js/play.js?v=4"></script>
 </body>
 </html>

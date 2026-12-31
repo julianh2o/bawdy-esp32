@@ -16,6 +16,7 @@ from lightd import logs
 from lightd.config import ConfigError, ControllerStore, validate_zones, write_json_atomic
 from lightd.lua import RUNTIME_PATH, PatternError, Pattern
 from lightd.patterns import LibraryError, PatternLibrary
+from lightd.play import PlayError, PlayStore
 from lightd.planes import MAX_GUIDE_BYTES, PlaneError, PlaneStore, channel_coords, resolve
 from lightd.registry import Registry
 from lightd.runs import OverlayConflict, RunManager
@@ -27,6 +28,7 @@ log = logging.getLogger(__name__)
 
 MAX_BODY = 256 * 1024
 MAX_PLANE_BODY = 4 * 1024 * 1024  # a plane's full item list can be big
+MAX_PLAY_BODY = 2 * 1024 * 1024  # a saved Play looper pattern
 
 
 class Raw:
@@ -50,6 +52,7 @@ class Lightd:
     def __init__(
         self, store: ControllerStore, registry: Registry, library: PatternLibrary, runs: RunManager, loop: Any,
         scenes: SceneStore | None = None, log_buffer: logs.LogBuffer | None = None, planes: PlaneStore | None = None,
+        play: PlayStore | None = None,
     ) -> None:
         self.store = store
         self.registry = registry
@@ -59,6 +62,7 @@ class Lightd:
         self.scenes = scenes if scenes is not None else SceneStore(None, library, registry)
         self.logs = log_buffer if log_buffer is not None else logs.buffer
         self.planes = planes if planes is not None else PlaneStore(None)
+        self.play = play if play is not None else PlayStore(None)
         self.planes.on_change = self._plane_changed
         self.scenes.planes = self  # scenes with plane entries look planes up through plane_info / plane_coords
         self._channels_sig: Any = None
@@ -379,6 +383,9 @@ def _route(app: Lightd, method: str, path: str, body: dict[str, Any], query: dic
     if head == "planes":
         return _planes(app, method, parts[1:], body, query)
 
+    if head == "play":
+        return _play(app, method, parts[1:], body, query)
+
     if head == "stop" and method == "POST":
         return 200, {"status": "ok", "stopped": app.runs.stop_targets(body.get("targets"))}
 
@@ -575,6 +582,32 @@ def _planes(app: Lightd, method: str, parts: list[str], body: Any, query: dict[s
     raise ApiError(404, f"No endpoint {method} /api/planes/{'/'.join(parts)}")
 
 
+def _play(app: Lightd, method: str, parts: list[str], body: dict[str, Any], query: dict[str, str]) -> tuple[int, Any]:
+    """Play page storage: saved looper patterns and the usage event log (see lightd/play.py)."""
+    store = app.play
+    if parts == ["patterns"]:
+        if method == "GET":
+            return 200, {"patterns": store.list_patterns()}
+        if method == "POST":
+            return 200, store.save_pattern(body)
+    if len(parts) == 2 and parts[0] == "patterns":
+        if method == "GET":
+            return 200, store.get_pattern(parts[1])
+        if method == "DELETE":
+            store.delete_pattern(parts[1])
+            return 200, {"status": "ok"}
+    if parts == ["events"]:
+        if method == "POST":
+            return 200, {"status": "ok", "added": store.add_events(body.get("events"))}
+        if method == "GET":
+            try:
+                limit = max(1, min(5000, int(query.get("limit") or 500)))
+            except ValueError:
+                raise ApiError(400, "'limit' must be a number")
+            return 200, store.events(limit, query.get("type") or None)
+    raise ApiError(404, f"No endpoint {method} /api/play/{'/'.join(parts)}")
+
+
 def _logs(app: Lightd, query: dict[str, str]) -> Any:
     """Recent log records: ?since=<seq> (only newer ones), ?level=warning, ?limit=N (newest N, default 500),
     ?format=text for plain text."""
@@ -756,7 +789,7 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         planes = path.startswith("/api/planes")
         raw = planes and path.rstrip("/").endswith("/guide")
-        limit = MAX_GUIDE_BYTES if raw else MAX_PLANE_BODY if planes else MAX_BODY
+        limit = MAX_GUIDE_BYTES if raw else MAX_PLANE_BODY if planes else MAX_PLAY_BODY if path.startswith("/api/play/") else MAX_BODY
         if length > limit:
             self.close_connection = True  # the unread body would otherwise be parsed as the next request
             raise ApiError(413, "Request body too large")
@@ -782,7 +815,7 @@ class _Handler(BaseHTTPRequestHandler):
             status, payload = e.status, {"status": "error", "message": str(e), **e.extra}
         except PatternError as e:
             status, payload = 400, {"status": "error", **e.to_dict()}
-        except PlaneError as e:
+        except (PlaneError, PlayError) as e:
             status, payload = e.status, {"status": "error", "message": str(e), **e.extra}
         except (LibraryError, SceneError, SegmentError) as e:
             status, payload = e.status, {"status": "error", "message": str(e)}

@@ -2,12 +2,18 @@ import {
   addPoint, alignStroke, angleToHue, liveStrokeDeadline, loopLength, phaseAt, shouldRelease,
   MAX_LAYERS, MAX_STROKES, POINT_INTERVAL, LOOP_COLOURS, motionEnvelope, nextBoundary,
 } from "./play-loop.js?v=3";
+import { barPosition, beatFlash, beatSample, beatsUntil, nextDownbeat, trackBeat, GRID_BEATS } from "./play-beat.js?v=1";
 import { iconize } from "./icons.js";
 
 const API = "/engine/api";
 const SAVED_RUNS = "lightd.play.runs";
 const SAVED_PLANES = "lightd.play.planes";
 const SAVED_TRAILS = "lightd.play.trails";
+const SAVED_GRID = "lightd.play.beatgrid";
+const SAVED_OFFSET = "lightd.play.beatoffset";
+const SAVED_AUTHOR = "lightd.play.author";
+const BEAT_POLL_MS = 500;
+const IDLE_ACTIVITY_S = 30;
 const MODES = {
   sweeps: ["Sweeps", "Drag to push a bar of colour across the wall. Flick and let go to send it gliding."],
   ripples: ["Ripples", "Tap for a white ring. Swipe to launch a coloured ring from where you started."],
@@ -22,7 +28,11 @@ const BRUSHES = new Set(["rainbow", "glitter", "twinkle", "flame"]);
 
 const $ = (id) => document.getElementById(id);
 const pad = $("pad");
-const kiosk = new URLSearchParams(location.search).has("kiosk");
+// Installed to the home screen (play.webmanifest starts at /play?kiosk) counts as kiosk too, in case the OS ignores
+// the manifest's start_url (older iOS keeps the URL the page was added from).
+const installed = ["standalone", "fullscreen"].some((m) => globalThis.matchMedia?.(`(display-mode: ${m})`).matches)
+  || navigator.standalone === true;
+const kiosk = new URLSearchParams(location.search).has("kiosk") || installed;
 const emptyLoops = (colourCount = 0) => ({ anchor: 0, base: 0, colourCount, layers: [] });
 const loopTint = (count) => LOOP_COLOURS[count % LOOP_COLOURS.length];
 const wallTime = () => performance.timeOrigin + performance.now();
@@ -42,6 +52,11 @@ let brush = "rainbow";
 let loops = emptyLoops();
 let selectedId = null;
 let showAllTrails = readLocal(SAVED_TRAILS) !== false;
+let beatGrid = readLocal(SAVED_GRID) === true;
+let beatOffset = Number.isInteger(readLocal(SAVED_OFFSET)) ? readLocal(SAVED_OFFSET) : 0;
+let beatModel = null;
+let beatPolling = false;
+let savedPatterns = [];
 let recording = null;
 let countdownTimer;
 let live = [];
@@ -80,6 +95,55 @@ function message(text = "", error = false) {
   el.textContent = text;
   el.hidden = !text;
   el.classList.toggle("error", error);
+}
+
+// ----- usage log (POST /play/events, batched; see API.md "Play mode") -----
+
+const session = (globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2)).slice(0, 8);
+const eventQueue = [];
+let flushing = false;
+let activity = null;
+
+function track(type, data = {}) {
+  eventQueue.push({ type, at: Math.round(serverNow() * 1000) / 1000, session, kiosk, ...data });
+  if (eventQueue.length > 500) eventQueue.splice(0, eventQueue.length - 500);
+  if (eventQueue.length >= 50) void flushEvents();
+}
+
+async function flushEvents(keepalive = false) {
+  if (!eventQueue.length || (flushing && !keepalive)) return;
+  const events = eventQueue.splice(0, 200);
+  flushing = true;
+  try {
+    const res = await fetch(`${API}/play/events`, {
+      method: "POST", keepalive, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ events }),
+    });
+    if (res.status >= 500) throw new Error(`HTTP ${res.status}`);
+  } catch {
+    eventQueue.unshift(...events); // lightd away: try again on the next flush
+  } finally {
+    flushing = false;
+  }
+}
+
+// An activity period runs from the first touch until IDLE_ACTIVITY_S without one: one event per period, not per touch.
+function noteActivity(stroke) {
+  const now = serverNow();
+  if (!activity) activity = { start: now, strokes: 0, modes: new Set(), planes: new Set() };
+  activity.last = now;
+  activity.strokes += 1;
+  activity.modes.add(stroke.mode);
+  for (const plane of stroke.planes) activity.planes.add(plane);
+}
+
+function endActivity(force = false) {
+  if (!activity || (!force && serverNow() - activity.last < IDLE_ACTIVITY_S)) return;
+  const { start, last, strokes, modes, planes: used } = activity;
+  activity = null;
+  track("activity", {
+    start: Math.round(start), end: Math.round(last), duration: Math.round((last - start) * 10) / 10, strokes,
+    modes: [...modes], planes: [...used],
+  });
 }
 
 async function syncClock(tries = 3) {
@@ -279,10 +343,18 @@ function updateCountdown(now = serverNow()) {
     renderControls();
     return;
   }
+  countdown.hidden = false;
+  if (recording.grid && beatModel) {
+    // Count down in beats to the grid's "1"; the start time itself was fixed when Record was pressed.
+    const beats = Math.max(1, beatsUntil(beatModel, now, recording.start));
+    countdown.textContent = beats;
+    countdown.setAttribute("aria-label", `Recording in ${beats} ${beats === 1 ? "beat" : "beats"}`);
+    countdownTimer = setTimeout(updateCountdown, Math.max(1, Math.min(50, remaining * 1000)));
+    return;
+  }
   const seconds = Math.ceil(remaining);
   countdown.textContent = seconds;
   countdown.setAttribute("aria-label", `Recording in ${seconds} ${seconds === 1 ? "second" : "seconds"}`);
-  countdown.hidden = false;
   countdownTimer = setTimeout(updateCountdown, Math.max(1, (remaining - seconds + 1) * 1000));
 }
 
@@ -294,18 +366,26 @@ async function toggleRecording() {
     if (recording.waiting) {
       stopRecording();
       renderControls();
+      track("record.cancel");
       return;
     }
   }
   if (!recording) {
     if (!selected.size) return message("Pick at least one plane to record", true);
     message();
-    const waiting = loops.layers.length > 0 && loops.base > 0;
+    const looping = loops.layers.length > 0 && loops.base > 0;
+    // With the beat grid on and no loops yet, the first loop starts on the grid's next "1" and its length snaps to
+    // 2..64 beats (L/4..8L around one 8-beat bar). Later loops line up with the first one, grid or not.
+    const grid = !looping && beatGrid && beatModel
+      ? { base: GRID_BEATS * beatModel.period, bpm: beatModel.bpm } : null;
+    const waiting = looping || !!grid;
     // Use the exact boundary even if the browser wakes the timer late. captureStroke
     // accepts a release at/after this timestamp; the save trims any earlier samples.
-    recording = { start: waiting ? nextBoundary(t, loops.anchor, loops.base) : t, events: [], waiting };
+    const start = looping ? nextBoundary(t, loops.anchor, loops.base) : grid ? nextDownbeat(beatModel, t, beatOffset) : t;
+    recording = { start, events: [], waiting, grid };
     if (waiting) updateCountdown(t);
     renderControls();
+    track("record.start", { grid: !!grid, bpm: grid ? Math.round(grid.bpm * 10) / 10 : undefined, loops: loops.layers.length });
     return;
   }
   const take = recording;
@@ -315,11 +395,14 @@ async function toggleRecording() {
     ...stroke, pts: stroke.pts.filter(([time]) => time >= take.start),
   })).filter((stroke) => stroke.pts.length);
   renderControls();
-  if (!events.length) return message("Nothing recorded");
+  if (!events.length) {
+    track("record.empty");
+    return message("Nothing recorded");
+  }
   await exclusive(async () => {
-    const len = loopLength(t - take.start, loops.base);
+    const len = loopLength(t - take.start, loops.base || take.grid?.base || 0);
     const anchor = loops.base ? loops.anchor : take.start;
-    const base = loops.base || len;
+    const base = loops.base || take.grid?.base || len;
     const strokes = events.slice(-MAX_STROKES);
     const targets = [...new Set(strokes.flatMap((stroke) => stroke.planes))];
     const first = strokes[0];
@@ -334,6 +417,8 @@ async function toggleRecording() {
     try {
       for (const plane of targets) await grabPlane(plane);
       await saveLayers({ anchor, base, colourCount: loops.colourCount + 1, layers: [...loops.layers, layer].slice(-MAX_LAYERS) });
+      track("record.stop", { len: Math.round(len * 1000) / 1000, strokes: strokes.length, modes: [...new Set(strokes.map((s) => s.mode))],
+        planes: targets, grid: !!take.grid, layers: loops.layers.length });
     } catch (error) {
       recording = take; // keep the captured gesture(s) available for a retry
       throw error;
@@ -349,10 +434,12 @@ function tick() {
   if (live.length !== count) liveDirty = true;
   if (ready && !busy && snapshots.size && shouldRelease(nowMs, lastActivity, held.size, loops.layers.length, live.length)) {
     lastActivity = nowMs; // pace retries if a disconnected lightd can't restore yet
+    track("release", { reason: "idle", planes: [...snapshots.keys()] });
     void exclusive(release);
   } else {
     pushLive();
   }
+  endActivity();
 }
 
 // ----- pad and display -----
@@ -384,6 +471,7 @@ function startStroke(id, sample, geometry = {}) {
   if (live.length >= MAX_STROKES) evictStroke();
   live.push(stroke);
   held.set(id, stroke);
+  noteActivity(stroke);
   preview(stroke, sample);
   lastActivity = performance.now();
   liveDirty = true;
@@ -509,20 +597,42 @@ function button(text, handler) {
   return el;
 }
 
+let planesLogTimer;
+
+function planesLabel() {
+  const count = selected.size;
+  if (!planes.length) return "No planes configured";
+  return `${count || "No"} ${count === 1 ? "plane" : "planes"} selected`;
+}
+
+function openPlanes(open) {
+  $("planes").hidden = !open;
+  $("planes-toggle").setAttribute("aria-expanded", String(open));
+}
+
 function renderPlanes() {
-  const chips = planes.map(({ id, name }) => {
-    const chip = button(name, () => {
-      if (selected.has(id)) selected.delete(id);
-      else selected.add(id);
-      chip.setAttribute("aria-pressed", String(selected.has(id)));
+  const rows = planes.map(({ id, name }) => {
+    const row = document.createElement("label");
+    row.className = "plane-option";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.value = id;
+    box.checked = selected.has(id);
+    box.addEventListener("change", () => {
+      if (box.checked) selected.add(id);
+      else selected.delete(id);
       try { localStorage.setItem(SAVED_PLANES, JSON.stringify([...selected])); } catch { /* optional */ }
+      $("planes-toggle").textContent = planesLabel();
       renderControls();
+      // Log where people point the pad, once they've settled on a set.
+      clearTimeout(planesLogTimer);
+      planesLogTimer = setTimeout(() => track("planes", { planes: [...selected] }), 3000);
     });
-    chip.className = "plane-chip";
-    chip.setAttribute("aria-pressed", String(selected.has(id)));
-    return chip;
+    row.append(box, name);
+    return row;
   });
-  $("planes").replaceChildren(...(chips.length ? chips : ["No planes configured"]));
+  $("planes").replaceChildren(...(rows.length ? rows : ["No planes configured"]));
+  $("planes-toggle").textContent = planesLabel();
 }
 
 function renderControls() {
@@ -532,6 +642,9 @@ function renderControls() {
   rec.setAttribute("aria-pressed", String(!!recording));
   rec.disabled = !ready || busy || (!recording && !selected.size);
   $("clear").disabled = !ready || busy || !loops.layers.length;
+  $("save-pattern").disabled = !ready || busy || !loops.layers.length;
+  $("load-pattern").disabled = !ready || busy || !savedPatterns.length;
+  $("planes-toggle").disabled = !ready;
   $("done").disabled = !ready || busy;
   for (const el of $("layers").querySelectorAll("button, input")) el.disabled = busy;
 }
@@ -670,9 +783,15 @@ function renderLayers() {
     head.className = "playhead";
     line.append(waveform(layer), head);
     playheads.set(layer, head);
-    const mute = button(layer.muted ? "Unmute" : "Mute", () => editLayer(layer.id, (old) => [{ ...old, muted: !old.muted }]));
+    const mute = button(layer.muted ? "Unmute" : "Mute", () => {
+      track("layer.mute", { muted: !layer.muted, mode: layer.mode });
+      return editLayer(layer.id, (old) => [{ ...old, muted: !old.muted }]);
+    });
     mute.setAttribute("aria-pressed", String(!!layer.muted));
-    const remove = button("Delete", () => editLayer(layer.id, () => []));
+    const remove = button("Delete", () => {
+      track("layer.delete", { mode: layer.mode, layers: loops.layers.length - 1 });
+      return editLayer(layer.id, () => []);
+    });
     remove.setAttribute("aria-label", `Delete ${layer.name}`);
     row.append(name, line, mute, remove);
     return row;
@@ -807,6 +926,7 @@ function paintLive(now, width, height) {
 
 function paint(time) {
   const now = serverNow();
+  paintBeat(now);
   for (const [layer, head] of playheads) head.style.left = `${phaseAt(now, loops.anchor, layer.len) / layer.len * 100}%`;
   if (ctx) {
     const width = canvas.clientWidth, height = canvas.clientHeight;
@@ -837,6 +957,159 @@ function paint(time) {
   requestAnimationFrame(paint);
 }
 
+// ----- beat grid -----
+
+const beatCanvas = $("beat-canvas");
+const beatCtx = beatCanvas.getContext("2d");
+
+async function pollBeat() {
+  if (!beatGrid || beatPolling || document.hidden) return;
+  beatPolling = true;
+  try {
+    const [bpm, next] = await Promise.all([
+      api("GET", "/values/audio.bpm", undefined, true), api("GET", "/values/audio.next_beat", undefined, true),
+    ]);
+    const sample = bpm && next ? beatSample(bpm.value, next.value, Math.min(bpm.updated, next.updated), serverNow()) : null;
+    beatModel = trackBeat(beatModel, sample);
+  } catch {
+    beatModel = null;
+  } finally {
+    beatPolling = false;
+  }
+}
+
+function setBeatGrid(on) {
+  beatGrid = on;
+  $("beat-grid").checked = on;
+  $("beatgrid").hidden = !on;
+  try { localStorage.setItem(SAVED_GRID, JSON.stringify(on)); } catch { /* optional */ }
+  if (!on) {
+    beatModel = null;
+    pad.style.removeProperty("--beat");
+  } else {
+    void pollBeat();
+  }
+}
+
+function nudgeBeat(step) {
+  beatOffset = (((beatOffset + step) % GRID_BEATS) + GRID_BEATS) % GRID_BEATS;
+  try { localStorage.setItem(SAVED_OFFSET, JSON.stringify(beatOffset)); } catch { /* optional */ }
+  track("grid.nudge", { step, offset: beatOffset });
+}
+
+function paintBeat(now) {
+  if (!beatGrid) return;
+  const bpmLabel = beatModel ? `${Math.round(beatModel.bpm)} BPM` : "-- BPM";
+  const label = $("bpm");
+  if (label.textContent !== bpmLabel) label.textContent = bpmLabel;
+  const flash = beatModel ? beatFlash(beatModel, now, beatOffset) : { amount: 0, strong: false };
+  pad.style.setProperty("--beat", (flash.amount * (flash.strong ? 1 : 0.55)).toFixed(3));
+  if (!beatCtx) return;
+  const width = beatCanvas.clientWidth, height = beatCanvas.clientHeight;
+  const ratio = Math.min(devicePixelRatio || 1, 2);
+  const w = Math.round(width * ratio), h = Math.round(height * ratio);
+  if (!w || !h) return;
+  if (beatCanvas.width !== w || beatCanvas.height !== h) { beatCanvas.width = w; beatCanvas.height = h; }
+  const g = beatCtx;
+  g.setTransform(ratio, 0, 0, ratio, 0, 0);
+  g.clearRect(0, 0, width, height);
+  const cell = width / GRID_BEATS;
+  const bar = beatModel ? barPosition(beatModel, now, beatOffset) : null;
+  if (bar) {
+    // The current beat's cell glows and fades over the beat.
+    g.globalAlpha = 0.18 + 0.4 * (1 - bar.frac);
+    g.fillStyle = bar.beat === 0 ? "#c4a0ff" : "#7c6aa8";
+    g.fillRect(bar.beat * cell, 0, cell, height);
+  }
+  for (let i = 0; i <= GRID_BEATS; i++) {
+    const x = Math.min(width - 1, Math.max(1, Math.round(i * cell)));
+    const downbeat = i % GRID_BEATS === 0;
+    const hit = bar && i === bar.beat && bar.frac < 0.35;
+    g.globalAlpha = beatModel ? (hit ? 1 : downbeat ? 0.85 : 0.45) : 0.2;
+    g.fillStyle = hit ? "#fff" : downbeat ? "#e6dcff" : "#b9a9e0";
+    const lineWidth = downbeat ? 3 : hit ? 3 : 1.5;
+    g.fillRect(x - lineWidth / 2, downbeat ? 0 : height * 0.2, lineWidth, downbeat ? height : height * 0.6);
+  }
+  if (bar) {
+    g.globalAlpha = 0.95;
+    g.fillStyle = "#fff";
+    g.fillRect(bar.position * cell - 1, 0, 2, height);
+  }
+  g.globalAlpha = 1;
+}
+
+// ----- saved patterns -----
+
+async function refreshPatterns() {
+  try {
+    savedPatterns = (await api("GET", "/play/patterns")).patterns;
+  } catch { return; }
+  const select = $("load-pattern");
+  const options = savedPatterns.map((p) => {
+    const option = document.createElement("option");
+    option.value = p.id;
+    option.textContent = `${p.name} · by ${p.author}`;
+    return option;
+  });
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = savedPatterns.length ? "Load pattern" : "No saved patterns";
+  select.replaceChildren(placeholder, ...options);
+  select.value = "";
+  renderControls();
+}
+
+const saveDialog = $("save-dialog");
+
+function openSave() {
+  if (!loops.layers.length) return;
+  $("save-author").value = readLocal(SAVED_AUTHOR) || "";
+  $("save-name").value = "";
+  saveDialog.returnValue = "cancel";
+  saveDialog.showModal();
+  ($("save-author").value ? $("save-name") : $("save-author")).focus();
+}
+
+saveDialog.addEventListener("close", () => {
+  if (saveDialog.returnValue !== "save") return;
+  const author = $("save-author").value.trim();
+  const name = $("save-name").value.trim();
+  if (!author || !name) return;
+  try { localStorage.setItem(SAVED_AUTHOR, JSON.stringify(author)); } catch { /* optional */ }
+  void exclusive(async () => {
+    const saved = await api("POST", "/play/patterns", { name, author, loops });
+    track("save", { id: saved.id, name, author, layers: saved.layers, planes: saved.planes });
+    message(`Saved “${name}”`);
+    await refreshPatterns();
+  });
+});
+
+async function loadPattern(id) {
+  const doc = await api("GET", `/play/patterns/${encodeURIComponent(id)}`);
+  const known = new Set(planes.map((plane) => plane.id));
+  // Keep only planes that still exist; drop strokes and layers that have none left.
+  const layers = doc.loops.layers.flatMap((layer, index) => {
+    const events = layer.events.map((stroke) => ({ ...stroke, planes: (stroke.planes || []).filter((p) => known.has(p)) }))
+      .filter((stroke) => stroke.planes.length);
+    const used = (layer.planes || []).filter((p) => known.has(p));
+    if (!events.length || !used.length) return [];
+    return [{ ...layer, planes: used, events, tint: LOOP_COLOURS.includes(layer.tint) ? layer.tint : loopTint(index),
+      id: globalThis.crypto?.randomUUID?.() || `${id}-${index}-${Math.random().toString(36).slice(2)}` }];
+  }).slice(-MAX_LAYERS);
+  if (!layers.length) throw new Error(`None of “${doc.name}”'s planes exist any more`);
+  stopRecording();
+  for (const plane of new Set(layers.flatMap((layer) => layer.planes))) await grabPlane(plane);
+  // Events are stored as phases after the anchor, so starting the anchor now plays the pattern from its top. With the
+  // beat grid on, anchor it on the bar's latest "1" instead so the loaded loops land on the beat.
+  const now = serverNow();
+  const anchor = beatGrid && beatModel ? nextDownbeat(beatModel, now, beatOffset, 0) - GRID_BEATS * beatModel.period : now;
+  await saveLayers({ anchor, base: doc.loops.base, colourCount: Math.max(layers.length, doc.loops.colourCount || 0), layers });
+  lastActivity = performance.now();
+  track("load", { id, name: doc.name, author: doc.author, layers: layers.length, dropped: doc.loops.layers.length - layers.length });
+  const dropped = doc.loops.layers.length - layers.length;
+  message(`Loaded “${doc.name}” by ${doc.author}${dropped ? ` (${dropped} ${dropped === 1 ? "loop" : "loops"} skipped: plane gone)` : ""}`);
+}
+
 // ----- kiosk and startup -----
 
 let wakeLock = null;
@@ -865,9 +1138,18 @@ trailsSwitch.addEventListener("change", () => {
 
 const clearDialog = $("clear-dialog");
 let clearAction;
+function confirmAction(title, ok, action) {
+  $("clear-title").textContent = title;
+  $("confirm-ok").textContent = ok;
+  clearAction = action;
+  clearDialog.returnValue = "cancel";
+  clearDialog.showModal();
+}
+
 function confirmClear(action, done = false) {
   const count = loops.layers.length;
   $("clear-title").textContent = `${done ? "Stop playback and clear" : "Clear"} all ${count} ${count === 1 ? "loop" : "loops"}?`;
+  $("confirm-ok").textContent = "Clear all";
   clearAction = action;
   clearDialog.returnValue = "cancel";
   clearDialog.showModal();
@@ -879,9 +1161,13 @@ clearDialog.addEventListener("close", () => {
   if (clearDialog.returnValue === "clear" && action) void exclusive(action);
 });
 iconize($("clear"), "trash");
-$("clear").addEventListener("click", () => confirmClear(() => saveLayers(emptyLoops())));
+$("clear").addEventListener("click", () => confirmClear(() => {
+  track("clear", { layers: loops.layers.length });
+  return saveLayers(emptyLoops());
+}));
 $("done").addEventListener("click", () => {
   const finish = async () => {
+    track("done", { layers: loops.layers.length, planes: [...snapshots.keys()] });
     if (loops.layers.length || loops.colourCount) await saveLayers(emptyLoops());
     stopRecording();
     await release();
@@ -894,11 +1180,43 @@ for (const el of document.querySelectorAll("button[data-mode], button[data-brush
     if (Object.hasOwn(MODES, el.dataset.mode) && mode !== el.dataset.mode) {
       for (const id of pinchTouches.keys()) finishStroke({ pointerId: id }, true);
       mode = el.dataset.mode;
+      track("mode", { mode });
     }
-    if (BRUSHES.has(el.dataset.brush)) brush = el.dataset.brush;
+    if (BRUSHES.has(el.dataset.brush) && brush !== el.dataset.brush) {
+      brush = el.dataset.brush;
+      track("brush", { brush });
+    }
     renderMode();
   });
 }
+$("beat-grid").addEventListener("change", (event) => {
+  setBeatGrid(event.target.checked);
+  track("grid", { on: beatGrid });
+});
+$("beat-earlier").addEventListener("click", () => nudgeBeat(-1));
+$("beat-later").addEventListener("click", () => nudgeBeat(1));
+$("save-pattern").addEventListener("click", openSave);
+$("load-pattern").addEventListener("focus", () => void refreshPatterns());
+$("load-pattern").addEventListener("change", (event) => {
+  const id = event.target.value;
+  event.target.value = "";
+  const entry = savedPatterns.find((p) => p.id === id);
+  if (!entry) return;
+  const load = () => loadPattern(id);
+  if (loops.layers.length) {
+    const count = loops.layers.length;
+    confirmAction(`Replace your ${count} ${count === 1 ? "loop" : "loops"} with “${entry.name}”?`, "Load", load);
+  } else {
+    void exclusive(load);
+  }
+});
+$("planes-toggle").addEventListener("click", () => openPlanes($("planes").hidden));
+document.addEventListener("pointerdown", (event) => {
+  if (!$("planes").hidden && !event.target.closest?.(".plane-picker")) openPlanes(false);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("planes").hidden) openPlanes(false);
+});
 if (kiosk) {
   document.documentElement.classList.add("kiosk");
   document.querySelectorAll(".pagenav, #done").forEach((el) => { el.hidden = true; });
@@ -909,6 +1227,8 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     for (const id of pinchTouches.keys()) finishStroke({ pointerId: id }, true);
     for (const id of held.keys()) finishStroke({ pointerId: id }, true);
+    endActivity(true);
+    void flushEvents(true);
   } else {
     void keepAwake();
     if (ready) void syncClock(1).catch(() => {});
@@ -916,7 +1236,13 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+addEventListener("pagehide", () => {
+  endActivity(true);
+  void flushEvents(true);
+});
+
 async function init() {
+  setBeatGrid(beatGrid);
   renderControls();
   renderMode();
   requestAnimationFrame(paint);
@@ -946,6 +1272,10 @@ async function init() {
     renderLayers();
     if (!loops.layers.length && snapshots.size) await exclusive(release);
     setInterval(tick, POINT_INTERVAL * 1000);
+    setInterval(pollBeat, BEAT_POLL_MS);
+    setInterval(() => void flushEvents(), 10000);
+    void refreshPatterns();
+    track("open", { installed, width: innerWidth, height: innerHeight, loops: loops.layers.length, grid: beatGrid });
     setInterval(() => { if (!document.hidden) void syncClock(1).catch(() => {}); }, 30000);
   } catch (error) {
     message(`Can't start Play: ${error.message}. Reload to retry.`, true);
