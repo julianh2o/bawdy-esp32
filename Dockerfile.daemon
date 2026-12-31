@@ -59,6 +59,7 @@ ENV APP_VERSION="${VERSION}" \
     SCENES_FILE=/config/scenes.json \
     PLANES_FILE=/config/planes.json \
     SEGMENTS_DIR=/config/segments \
+    PLAY_DIR=/config/play \
     BUILTIN_PATTERNS_DIR=/app/patterns
 
 USER wled

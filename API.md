@@ -221,9 +221,12 @@ curl -X PUT $API/values/wand.waves -d "{\"value\": [{\"t0\": $(date +%s.%N), \"d
 
 The web UI's `/play` page is a touch pad for the planes, with a looper. `/play?kiosk` (any value) is the same page as
 a full-screen web app for a kiosk iPad: no page pills or links, no scrolling, zoom or text selection, and a screen
-wake lock where the browser has one. The left column has the looper card (Record, the layers with a playhead each,
-mute/rename/delete, Clear all), the modes, the plane chips and the mode settings; the pad takes the right two
-thirds. It needs no endpoint of its own: the page sends gestures, and lightd draws them with the built-in plane
+wake lock where the browser has one. Adding /play to the home screen installs it as its own app (`play.webmanifest`:
+start URL `/play?kiosk`, fullscreen), and the page also switches to kiosk whenever it runs as an installed app
+(`display-mode: standalone|fullscreen` or iOS `navigator.standalone`). The left column has the plane picker on top
+("N planes selected", tap for a checklist), the looper card (Record, Use 8-beat grid, Show all trails, the layers with
+a playhead each, mute/rename/delete, Clear all, then Save and Load pattern), the modes and the mode settings; the pad
+takes the right two thirds. It needs no endpoint of its own: the page sends gestures, and lightd draws them with the built-in plane
 pattern `play`, one plane run per selected plane with the plane id in the run param `slot`.
 
 | Key | Value | Written |
@@ -282,6 +285,36 @@ pattern `play`, one plane run per selected plane with the plane id in the run pa
   so. A run someone started on the plane in the meantime is left alone.
 - A lightd restart clears the values, so leftover `play` runs draw nothing until the page loads and gives the planes
   back.
+- **8-beat grid.** The "Use 8-beat grid" switch reads BeatSync's `audio.bpm` and `audio.next_beat` (polled twice a
+  second; no update for 10 s, or a bpm outside 40-240, counts as no beat and shows "-- BPM"). The page keeps its own
+  beat count, re-anchored on every poll without renumbering, so the bar's "1" stays put while the BPM wobbles
+  (`js/play-beat.js`). While it's on, a strip above the pad shows one 8-beat bar (current beat lit, heavier line on
+  the "1", playhead, detected BPM at the inner left), the arrows at its ends move the "1" one beat earlier or later
+  (saved per device), and the pad's edge glows on every beat, stronger on the "1". With no loops yet, Record counts
+  down in beats to the next "1" and the first loop's length snaps to 2, 4, 8, 16, 32 or 64 beats (the usual L/4-8L
+  snap with L = one 8-beat bar); later loops follow the first loop's grid as before. Loading a pattern with the grid
+  on starts it on the current bar's "1".
+- **Saved patterns.** Save (enabled when there are loops) asks for your name (remembered on the device) and a pattern
+  name and stores the whole `play.layers` document in lightd. Load pattern lists them newest first as
+  "Name · by Author"; picking one replaces the loops (asking first when there are any), starts them from now and takes
+  over their planes. Loops whose planes no longer exist are skipped.
+- **Usage log.** The page batches events to `POST /api/play/events` every 10 s and when hidden or closed: `open`,
+  `activity` (one per period of touching, ended after 30 s idle: start, end, duration, strokes, modes, planes),
+  `mode`, `brush`, `planes`, `grid`, `grid.nudge`, `record.start` / `record.stop` / `record.cancel` / `record.empty`,
+  `layer.mute`, `layer.delete`, `clear`, `save`, `load`, `done`, `release` (idle give-back). Every event carries
+  `at` (lightd time), a per-page-load `session` and `kiosk`; lightd adds `received`. Single touches are not logged.
+
+| Endpoint | |
+|----------|---|
+| `GET /api/play/patterns` | Saved patterns, newest first: `{id, name, author, created, layers, planes}` |
+| `POST /api/play/patterns {name, author, loops}` | Save one (`loops` = a `play.layers` document with at least one layer; names up to 64 characters; 200 patterns max) |
+| `GET /api/play/patterns/<id>` | One pattern with its `loops` |
+| `DELETE /api/play/patterns/<id>` | Delete one (API only, no button) |
+| `POST /api/play/events {events: [{type, ...}]}` | Append up to 200 events (`type`: lowercase letters, digits, `.`, `_`, `-`) |
+| `GET /api/play/events?limit=500&type=<type>` | Newest events (oldest first), `total`, and `counts` by type over the whole log |
+
+Saved patterns live in `<PLAY_DIR>/patterns.json` and events in `<PLAY_DIR>/events.jsonl` (rotated to `events.jsonl.1`
+at 5 MB). `PLAY_DIR` / `--play` defaults to `config/play` (`/config/play` in the container).
 
 ```sh
 curl -X POST $API/runs -d '{"plane": "laser-wall", "pattern": "play", "params": {"slot": "laser-wall"}}'
