@@ -146,7 +146,10 @@
     starting_peachcore: "Starting peachcore on demeter…", loading_peachcore: "Loading the pattern in peachcore…",
     closing_peachcore: "Closing peachcore…" };
   const VIS_GROUPS = { plex: "Plex Visuals", peachcore: "peachcore" };
-  const vis = { enabled: false, pending: false, fastPoll: 0, itemsKey: "", plexWarned: false, peachWarned: false, last: null };
+  const VIS_ICONS = { cantrip: "/img/visuals/cantrip.svg", nye: "/img/visuals/nye.svg", plex: "/img/visuals/plex.svg",
+    peachcore: "/img/visuals/peachcore.svg" };
+  const vis = { enabled: false, pending: false, fastPoll: 0, itemsKey: "", plexWarned: false, peachWarned: false, last: null,
+    value: "", items: [], open: false, cursor: -1 };
 
   function visStatus(s) {
     if (s.busy) return [VIS_BUSY[s.busy] || "Working…", false];
@@ -159,40 +162,137 @@
     return ["Nothing playing", false];
   }
 
+  function visDuration(min) {
+    if (typeof min !== "number" || min <= 0) return "";
+    if (min < 60) return `${Math.round(min)} min`;
+    const h = min / 60;
+    return `${h < 10 ? Math.round(h * 10) / 10 : Math.round(h)} h`;
+  }
+
+  function visIcon(kind) {
+    const img = document.createElement("img");
+    img.className = "vpick-ico";
+    img.alt = "";
+    img.src = VIS_ICONS[kind] || "";
+    if (!VIS_ICONS[kind]) img.hidden = true;
+    return img;
+  }
+
+  // Custom picker (button + listbox) instead of a native <select>, so each row can carry its source's logo.
+  function buildVisualsList(items) {
+    const list = $("visuals-list");
+    list.textContent = "";
+    vis.items = [];
+    let group = null;
+    items.forEach((it) => {
+      const label = VIS_GROUPS[it.kind];
+      if (label && group !== it.kind) {
+        group = it.kind;
+        const h = document.createElement("div");
+        h.className = "vpick-group";
+        h.setAttribute("role", "presentation");
+        h.textContent = label;
+        list.appendChild(h);
+      } else if (!label) group = null;
+      const n = vis.items.length;
+      const opt = document.createElement("div");
+      opt.className = "vpick-opt" + (label ? " grouped" : "");
+      opt.id = `vopt-${n}`;
+      opt.setAttribute("role", "option");
+      opt.dataset.value = `${it.kind}:${it.id}`;
+      opt.dataset.index = String(n);
+      opt.title = it.title;
+      const title = document.createElement("span");
+      title.className = "vpick-title";
+      title.textContent = it.title;
+      opt.append(visIcon(it.kind), title);
+      const dur = visDuration(it.duration_min);
+      if (dur) {
+        const d = document.createElement("span");
+        d.className = "vpick-dur";
+        d.textContent = dur;
+        opt.appendChild(d);
+      }
+      list.appendChild(opt);
+      vis.items.push({ value: opt.dataset.value, kind: it.kind, title: it.title, el: opt });
+    });
+  }
+
+  function setVisValue(value, remember = false) {
+    const item = vis.items.find((i) => i.value === value) || null;
+    vis.value = item ? item.value : "";
+    for (const i of vis.items) i.el.setAttribute("aria-selected", i === item ? "true" : "false");
+    $("visuals-pick-label").textContent = item ? item.title : (vis.items.length ? "Pick something" : "Nothing to show");
+    $("visuals-pick").title = item ? item.title : "";
+    const box = $("visuals-icon");
+    box.classList.toggle("has-logo", Boolean(item && VIS_ICONS[item.kind]));
+    if (item && VIS_ICONS[item.kind]) {
+      let img = box.querySelector("img");
+      if (!img) { img = document.createElement("img"); img.alt = ""; box.appendChild(img); }
+      if (img.getAttribute("src") !== VIS_ICONS[item.kind]) img.src = VIS_ICONS[item.kind];
+    }
+    if (remember && vis.value) { try { localStorage.setItem(VIS_KEY, vis.value); } catch (_) { /* private mode */ } }
+    if (vis.last) syncVisualsButtons(vis.last);
+  }
+
+  function visCursor(n) {
+    if (!vis.items.length) return;
+    vis.cursor = Math.max(0, Math.min(vis.items.length - 1, n));
+    vis.items.forEach((i, k) => i.el.classList.toggle("active", k === vis.cursor));
+    const el = vis.items[vis.cursor].el;
+    $("visuals-list").setAttribute("aria-activedescendant", el.id);
+    el.scrollIntoView({ block: "nearest" });
+  }
+
+  function openVisuals() {
+    if (vis.open || !vis.items.length) return;
+    vis.open = true;
+    const list = $("visuals-list");
+    list.hidden = false;
+    $("visuals-pick").setAttribute("aria-expanded", "true");
+    $("visuals-pick-wrap").classList.add("open");
+    $("visuals-status").classList.add("covered");  // the list opens over it; don't let its top edge peek out
+    const cur = vis.items.findIndex((i) => i.value === vis.value);
+    // scroll the picked row to the middle of the list first, then mark it
+    if (cur >= 0) { const el = vis.items[cur].el; list.scrollTop = el.offsetTop - list.clientHeight / 2 + el.offsetHeight / 2; }
+    visCursor(cur >= 0 ? cur : 0);
+    list.focus({ preventScroll: true });
+  }
+
+  function closeVisuals(refocus = true) {
+    if (!vis.open) return;
+    vis.open = false;
+    $("visuals-list").hidden = true;
+    $("visuals-pick").setAttribute("aria-expanded", "false");
+    $("visuals-pick-wrap").classList.remove("open");
+    $("visuals-status").classList.remove("covered");
+    if (refocus) $("visuals-pick").focus({ preventScroll: true });
+  }
+
+  function syncVisualsButtons(s) {
+    const working = vis.pending || Boolean(s.busy);
+    $("visuals-play").disabled = working || !vis.value;
+    $("visuals-stop").disabled = working;
+    $("visuals-play").classList.toggle("busy", working);
+  }
+
   function renderVisuals(s) {
     vis.last = s;
-    const sel = $("visuals-pick");
     const items = s.items || [];
-    const key = JSON.stringify(items.map((i) => [i.kind, i.id, i.title]));
+    const key = JSON.stringify(items.map((i) => [i.kind, i.id, i.title, i.duration_min]));
     if (key !== vis.itemsKey) {
       vis.itemsKey = key;
-      const want = sel.value || localStorage.getItem(VIS_KEY) || "";
-      sel.textContent = "";
-      const groups = {};
-      for (const it of items) {
-        const opt = document.createElement("option");
-        opt.value = `${it.kind}:${it.id}`;
-        opt.textContent = it.title;
-        const label = VIS_GROUPS[it.kind];
-        if (label) {
-          if (!groups[it.kind]) {
-            groups[it.kind] = document.createElement("optgroup");
-            groups[it.kind].label = label;
-            sel.appendChild(groups[it.kind]);
-          }
-          groups[it.kind].appendChild(opt);
-        } else sel.appendChild(opt);
-      }
-      if (want && [...sel.options].some((o) => o.value === want)) sel.value = want;
+      const want = vis.value || localStorage.getItem(VIS_KEY) || "";
+      buildVisualsList(items);
+      $("visuals-pick").disabled = !vis.items.length;
+      setVisValue(vis.items.some((i) => i.value === want) ? want : (vis.items[0] ? vis.items[0].value : ""));
+      if (vis.open) { if (vis.items.length) visCursor(vis.cursor); else closeVisuals(false); }
     }
     const [text, live] = visStatus(s);
     const st = $("visuals-status");
     st.textContent = text;
     st.classList.toggle("live", live);
-    const working = vis.pending || Boolean(s.busy);
-    $("visuals-play").disabled = working || !sel.value;
-    $("visuals-stop").disabled = working;
-    $("visuals-play").classList.toggle("busy", working);
+    syncVisualsButtons(s);
     if (s.plex_error && !vis.plexWarned) { vis.plexWarned = true; toast(s.plex_error, true); }
     if (s.peachcore_error && !vis.peachWarned) { vis.peachWarned = true; toast(s.peachcore_error, true); }
   }
@@ -221,10 +321,39 @@
   }
 
   function setupVisuals() {
-    const sel = $("visuals-pick");
-    sel.addEventListener("change", () => { try { localStorage.setItem(VIS_KEY, sel.value); } catch (_) { /* private mode */ } });
+    const btn = $("visuals-pick");
+    const list = $("visuals-list");
+    btn.addEventListener("click", () => (vis.open ? closeVisuals() : openVisuals()));
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); openVisuals(); }
+    });
+    list.addEventListener("click", (e) => {
+      const opt = e.target.closest?.(".vpick-opt");
+      if (!opt) return;
+      setVisValue(opt.dataset.value, true);
+      closeVisuals();
+    });
+    list.addEventListener("pointermove", (e) => {
+      const opt = e.target.closest?.(".vpick-opt");
+      if (opt && e.pointerType === "mouse") visCursor(Number(opt.dataset.index));
+    });
+    list.addEventListener("keydown", (e) => {
+      const page = Math.max(1, Math.floor(list.clientHeight / 44));
+      const moves = { ArrowDown: vis.cursor + 1, ArrowUp: vis.cursor - 1, Home: 0, End: vis.items.length - 1,
+        PageDown: vis.cursor + page, PageUp: vis.cursor - page };
+      if (e.key in moves) { e.preventDefault(); visCursor(moves[e.key]); return; }
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        if (vis.items[vis.cursor]) setVisValue(vis.items[vis.cursor].value, true);
+        closeVisuals();
+      } else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeVisuals(); }
+      else if (e.key === "Tab") closeVisuals(false);
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (vis.open && !e.target.closest?.("#visuals-pick-wrap")) closeVisuals(false);
+    });
     $("visuals-play").addEventListener("click", () => {
-      const v = sel.value;
+      const v = vis.value;
       const i = v.indexOf(":");
       if (i < 0) return;
       try { localStorage.setItem(VIS_KEY, v); } catch (_) { /* private mode */ }
@@ -233,7 +362,7 @@
     $("visuals-stop").addEventListener("click", () => visualsRun("/visuals/stop", {}));
     document.addEventListener("visibilitychange", () => { if (!document.hidden) visualsRefresh(); });
     setInterval(visualsRefresh, POLL_MS);
-    visualsRefresh(true);  // fill the dropdown even if the page loads in a background tab
+    visualsRefresh(true);  // fill the picker even if the page loads in a background tab
   }
 
   // ---------- helpers ----------

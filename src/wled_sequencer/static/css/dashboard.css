@@ -320,9 +320,33 @@ input[type="range"]:disabled { opacity: 0.4; }
 .jam-button:active { transform: scale(.94); }
 /* visuals card (telemeter: Cantrip / NYE / Plex Visuals on the TV) */
 .visuals { margin: 0; }
-.visuals-row { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 48px; }
+.visuals-row { position: relative; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 48px; }
 .visuals-icon { flex: none; width: 40px; height: 40px; border-radius: 8px; background: var(--iris-soft); color: var(--iris); display: grid; place-items: center; }
 .visuals-icon svg { width: 22px; height: 22px; fill: currentColor; }
-.visuals-pick { flex: 1; min-width: 0; height: 40px; padding: 0 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text); font: inherit; font-size: 15px; text-overflow: ellipsis; }
+.visuals-icon.has-logo { background: transparent; }
+.visuals-icon.has-logo svg { display: none; }
+.visuals-icon img { width: 32px; height: 32px; display: block; }
+.visuals-icon:not(.has-logo) img { display: none; }
+/* custom picker: button + listbox (rows carry each source's logo) */
+.vpick { flex: 1; min-width: 0; }  /* the list anchors to .visuals-row so it spans the card */
+.visuals-pick { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; height: 40px; padding: 0 6px 0 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text); font: inherit; font-size: 15px; text-align: left; cursor: pointer; }
+.visuals-pick:disabled { opacity: 0.5; cursor: default; }
+.visuals-pick:focus-visible { outline: 2px solid var(--iris); outline-offset: 1px; }
+.vpick.open .visuals-pick { border-color: var(--iris); }
+.vpick-label { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.vpick-caret { flex: none; width: 22px; height: 22px; fill: var(--muted); transition: transform 0.15s; }
+.vpick.open .vpick-caret { transform: rotate(180deg); }
+.vpick-list { position: absolute; z-index: 30; top: calc(100% + 4px); left: -4px; right: -4px; max-height: min(62vh, 460px); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--border) transparent; overscroll-behavior: contain; padding: 6px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); box-shadow: 0 10px 34px rgba(30, 10, 60, 0.22); outline: none; }
+.vpick-list[hidden] { display: none; }
+.vpick-group { display: flex; align-items: center; gap: 8px; padding: 12px 8px 4px 42px; color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.vpick-opt { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 8px; border-radius: 10px; cursor: pointer; font-size: 15px; }
+.vpick-opt.active { background: var(--surface-2); }
+.vpick-opt[aria-selected="true"] { background: var(--iris-soft); color: var(--iris-deep); font-weight: 600; }
+.vpick-ico { flex: none; width: 24px; height: 24px; display: block; }
+.vpick-ico[hidden] { display: none; }
+.vpick-title { flex: 1; min-width: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; line-height: 1.25; }
+.vpick-dur { flex: none; min-width: 34px; text-align: right; color: var(--muted); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
+@media (prefers-color-scheme: dark) { .vpick-opt[aria-selected="true"] { color: var(--text); } .vpick-list { box-shadow: 0 10px 34px rgba(0, 0, 0, 0.5); } }
 .visuals-status { padding: 0 2px 8px 46px; color: var(--muted); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .visuals-status.live { color: var(--text); font-weight: 600; }
+.visuals-status.covered { visibility: hidden; }
