@@ -149,10 +149,17 @@
   const VIS_ICONS = { cantrip: "/img/visuals/cantrip.svg", nye: "/img/visuals/nye.svg", plex: "/img/visuals/plex.svg",
     peachcore: "/img/visuals/peachcore.svg" };
   const vis = { enabled: false, pending: false, fastPoll: 0, itemsKey: "", plexWarned: false, peachWarned: false, last: null,
-    value: "", items: [], open: false, cursor: -1 };
+    value: "", items: [], open: false, cursor: -1, retry: null };
+  // Play retries a launch that stalled (TV slow to wake, Moonlight or Cantrip not up in time: telemeter's 5xx timeouts
+  // usually work on a second go). Never for these: they'd fail the same way again, or someone else is mid-launch.
+  const VIS_TRIES = 3;
+  const VIS_RETRY_PAUSE_MS = 3000;
+  const VIS_NO_RETRY = new Set(["busy", "unknown_item", "not_on_screen", "not_configured", "not_deployed",
+    "moonlight_app_missing"]);
 
   function visStatus(s) {
     if (s.busy) return [VIS_BUSY[s.busy] || "Working…", false];
+    if (vis.retry) return [vis.retry, false];
     if (vis.pending) return ["Starting…", false];
     const a = s.active;
     if (a && (a.kind === "cantrip" || a.kind === "nye")) return [`Streaming ${a.title} from demeter`, true];
@@ -306,16 +313,50 @@
     }
   }
 
-  async function visualsRun(path, body) {
+  const visSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const visRetryable = (e) => !VIS_NO_RETRY.has(e.code) && !(e.status >= 400 && e.status < 500);
+
+  // after a failed try: wait out a launch telemeter is still finishing (our proxy gives up at 75 s, it may not have),
+  // then report whether the item we asked for ended up playing anyway
+  async function visSettled(body) {
+    const end = Date.now() + 90000;
+    let s = null;
+    while (Date.now() < end) {
+      try { s = await call("GET", "/visuals"); } catch (_) { s = null; }
+      if (s && !s.busy) break;
+      await visSleep(1500);
+    }
+    if (s) renderVisuals(s);
+    const a = s && s.active;
+    return Boolean(a && body && a.kind === body.kind && String(a.id) === String(body.id));
+  }
+
+  async function visualsRun(path, body, { retry = false } = {}) {
     if (vis.pending) return;
     vis.pending = true;
+    vis.retry = null;
     if (vis.last) renderVisuals(vis.last);
     vis.fastPoll = setInterval(() => visualsRefresh(true), 1000);  // live step text while it runs (up to ~60 s)
-    try { renderVisuals(await call("POST", path, body)); }
-    catch (e) { toast(e.message, true); }
-    finally {
+    try {
+      for (let attempt = 1; ; attempt++) {
+        try { renderVisuals(await call("POST", path, body)); break; }
+        catch (e) {
+          if (!retry || attempt >= VIS_TRIES || !visRetryable(e)) {
+            toast(attempt > 1 ? `${e.message} (gave up after ${attempt} tries)` : e.message, true);
+            break;
+          }
+          vis.retry = `Didn't take: ${e.message} Checking…`;
+          if (vis.last) renderVisuals(vis.last);
+          if (await visSettled(body)) break;  // it got there after all
+          vis.retry = `Didn't take: ${e.message} Trying again (${attempt + 1} of ${VIS_TRIES})…`;
+          if (vis.last) renderVisuals(vis.last);
+          await visSleep(VIS_RETRY_PAUSE_MS);
+        }
+      }
+    } finally {
       clearInterval(vis.fastPoll);
       vis.pending = false;
+      vis.retry = null;
       visualsRefresh(true);
     }
   }
@@ -357,7 +398,7 @@
       const i = v.indexOf(":");
       if (i < 0) return;
       try { localStorage.setItem(VIS_KEY, v); } catch (_) { /* private mode */ }
-      visualsRun("/visuals/launch", { kind: v.slice(0, i), id: v.slice(i + 1) });
+      visualsRun("/visuals/launch", { kind: v.slice(0, i), id: v.slice(i + 1) }, { retry: true });
     });
     $("visuals-stop").addEventListener("click", () => visualsRun("/visuals/stop", {}));
     document.addEventListener("visibilitychange", () => { if (!document.hidden) visualsRefresh(); });
@@ -379,6 +420,7 @@
     if (!resp.ok) {
       const err = new Error((data && data.message) || `HTTP ${resp.status}`);
       err.code = data && data.code;
+      err.status = resp.status;
       throw err;
     }
     if (data && data.warnings && data.warnings.length) toast(data.warnings[0], true);
